@@ -57,6 +57,18 @@ def test_prune_cleans_fts_and_marks(tmp_path: Path):
     assert conn.execute("SELECT count(*) FROM job_marks").fetchone()[0] == 0
 
 
+def test_prune_can_keep_marks(tmp_path: Path):
+    conn = store.connect(tmp_path / "jobs.db")
+    _mk(conn, "old", posted_at=_iso(days=-90), last_seen_at=_iso(days=-90))
+    conn.execute(
+        "INSERT INTO job_marks(source, source_id, viewed, hidden, marked_at)"
+        " VALUES ('itviec','old',1,0,?)", (_iso(days=-90),))
+    conn.commit()
+
+    assert store.prune(conn, keep_days=30, stale_days=7, delete_marks=False) == 1
+    assert conn.execute("SELECT count(*) FROM job_marks").fetchone()[0] == 1
+
+
 def test_prune_nothing_to_delete(tmp_path: Path):
     conn = store.connect(tmp_path / "jobs.db")
     _mk(conn, "fresh", posted_at=_iso(days=-1), last_seen_at=_iso(minutes=-1))

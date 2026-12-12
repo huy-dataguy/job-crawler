@@ -23,6 +23,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -264,7 +265,43 @@ def upsert(pg, table, cols, rows, conflict: tuple[str, ...], page=500):
     return len(rows)
 
 
-def main(full: bool = False):
+def delete_missing_jobs(pg, jobs) -> int:
+    """Xoá job trên cloud không còn trong SQLite (sau prune).
+
+    Chỉ gọi khi `--reconcile` để tránh xoá nhầm khi máy mới có SQLite chưa đủ.
+    """
+    if not jobs:
+        return 0
+    pairs = [(j["source"], j["source_id"]) for j in jobs]
+    with pg.cursor() as cur:
+        cur.execute("CREATE TEMP TABLE jc_keep(source text, source_id text)"
+                    " ON COMMIT DROP")
+        for i in range(0, len(pairs), 1000):
+            psycopg2.extras.execute_values(
+                cur, "INSERT INTO jc_keep VALUES %s", pairs[i:i + 1000],
+                page_size=1000)
+        cur.execute("CREATE INDEX ON jc_keep(source, source_id)")
+        cur.execute(
+            "DELETE FROM jobs j WHERE NOT EXISTS ("
+            " SELECT 1 FROM jc_keep k WHERE k.source=j.source"
+            " AND k.source_id=j.source_id)")
+        return cur.rowcount
+
+
+def _connect(url: str, attempts: int = 3):
+    """Neon compute có thể scale-to-zero; thử lại vài lần trước khi bỏ cuộc."""
+    last: Exception | None = None
+    for i in range(attempts):
+        try:
+            return psycopg2.connect(url, connect_timeout=30)
+        except psycopg2.OperationalError as exc:
+            last = exc
+            if i < attempts - 1:
+                time.sleep(2 ** i)
+    raise last  # type: ignore[misc]
+
+
+def main(full: bool = False, reconcile: bool = False):
     # DDL + bulk upsert phải dùng direct connection, không qua PgBouncer.
     db_url = (os.environ.get("DATABASE_URL_UNPOOLED")
               or os.environ.get("NEON_DATABASE_URL_UNPOOLED")
@@ -273,7 +310,7 @@ def main(full: bool = False):
         raise SystemExit("Thiếu DATABASE_URL_UNPOOLED (hoặc DATABASE_URL) — xem .env")
     local = sqlite3.connect(f"file:{config.DB_PATH}?mode=ro", uri=True)
     local.row_factory = sqlite3.Row
-    pg = psycopg2.connect(db_url, connect_timeout=30)
+    pg = _connect(db_url)
     pg.autocommit = False
     now = datetime.now().astimezone()
     state = {}
@@ -291,6 +328,7 @@ def main(full: bool = False):
         jobs = [build_job(r, now) for r in local.execute("SELECT * FROM jobs")]
         upsert(pg, "jobs", JOB_COLS, [[j[c] for c in JOB_COLS] for j in jobs], ("source", "source_id"))
         n_jobs = len(jobs)
+        deleted_jobs = delete_missing_jobs(pg, jobs) if reconcile else 0
 
         if full:
             marks = [{"source": r["source"], "source_id": r["source_id"],
@@ -353,7 +391,8 @@ def main(full: bool = False):
             "companies_since": now.isoformat(timespec="seconds"),
             "groups_built_at": groups_built_at,
         }, ensure_ascii=False, indent=1))
-        print(f"sync OK: jobs={n_jobs} (+{n_marks} marks nếu full) "
+        print(f"sync OK: jobs={n_jobs} deleted={deleted_jobs} "
+              f"(+{n_marks} marks nếu full) "
               f"companies={len(companies)} groups={len(groups)} runs={len(runs)}")
     finally:
         local.close()
@@ -361,4 +400,4 @@ def main(full: bool = False):
 
 
 if __name__ == "__main__":
-    main(full="--full" in sys.argv)
+    main(full="--full" in sys.argv, reconcile="--reconcile" in sys.argv)

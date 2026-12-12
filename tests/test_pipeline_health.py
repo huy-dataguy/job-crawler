@@ -121,6 +121,33 @@ def test_health_flags_stale_neon_sync(monkeypatch, tmp_path: Path):
         {"source": "neon_sync", "reason": "stale", "age_minutes": 120.0}]
 
 
+def test_health_flags_detail_error_rate(monkeypatch, tmp_path: Path):
+    db = _db(tmp_path)
+    monkeypatch.setattr(pipeline.config, "DB_PATH", db)
+    now = datetime(2026, 11, 17, 12, tzinfo=datetime.now().astimezone().tzinfo)
+    _write_sync_state(now)
+    fresh = now.isoformat(timespec="seconds")
+    for source in ("itviec", "topcv", "topdev", "companies"):
+        _insert_run(db, source=source, status="ok", finished_at=fresh)
+
+    conn = store.connect(db)
+    for i in range(20):
+        conn.execute(
+            "INSERT INTO jobs(source, source_id, title, company, url,"
+            " first_seen_at, last_seen_at, detail_attempted_at, detail_error)"
+            " VALUES (?,?,?,?,?,?,?,?,?)",
+            ("itviec", f"j{i}", f"Job {i}", "Example",
+             "https://example.com/j", fresh, fresh, fresh,
+             "itviec: HTTP 429 rate limited" if i < 10 else None))
+    conn.commit()
+    conn.close()
+
+    result = pipeline.health_check(now=now, notifier=RecordingAlert())
+    assert result["ok"] is False
+    assert any(i["source"] == "itviec" and i["reason"] == "detail_errors"
+               for i in result["issues"])
+
+
 def test_health_failed_alert_is_retried(monkeypatch, tmp_path: Path):
     db = _db(tmp_path)
     monkeypatch.setattr(pipeline.config, "DB_PATH", db)

@@ -16,9 +16,9 @@ Mỗi sàn là **một pipeline riêng** (`crawl_itviec`, `crawl_topcv`, `crawl_
 
 | Schedule | Cron | Script | Việc |
 | --- | --- | --- | --- |
-| crawl_topdev | `0 0 9,12,14,16 * * *` | crawl_topdev | API newest, 2 trang — bắt job mới sớm nhất |
-| crawl_itviec | `0 2 9,12,14,16 * * *` | crawl_itviec | 2 trang listing + Telegram |
-| crawl_topcv | `0 4 9,12,14,16 * * *` | crawl_topcv | 2 trang listing + Telegram |
+| crawl_topdev | `0 0 9,12,14,16,18 * * *` | crawl_topdev | API newest, 3 trang — bắt job mới sớm nhất |
+| crawl_itviec | `0 2 9,12,14,16,18 * * *` | crawl_itviec | 4 trang listing + Telegram |
+| crawl_topcv | `0 4 9,12,14,16,18 * * *` | crawl_topcv | 4 trang listing + Telegram |
 | deep_itviec | `0 0 5 * * *` | deep_itviec | 50 trang + kiểm tra job còn mở |
 | deep_topcv | `0 10 5 * * *` | deep_topcv | 20 trang + kiểm tra job còn mở |
 | deep_topdev | `0 20 5 * * *` | deep_topdev | đọc tới trang rỗng (full coverage) |
@@ -26,7 +26,8 @@ Mỗi sàn là **một pipeline riêng** (`crawl_itviec`, `crawl_topcv`, `crawl_
 | companies_pm | `0 25 18 * * *` | companies | Harvest + enrich danh bạ (tối) |
 | sync_hour | `0 20 * * * *` | sync_neon | Đẩy SQLite → Neon Postgres mỗi giờ |
 | verify_open | `0 35 * * * *` | verify_open | Recheck open-state mỗi giờ (xem dưới) |
-| health_hour | `0 45 * * * *` | health | Watchdog: lỗi/treo/không chạy → Telegram |
+| health_hour | `0 45 * * * *` | health | Watchdog: lỗi/treo/không chạy/detail lỗi → Telegram |
+| prune_weekly | `0 50 6 * * 7` | prune | Chủ nhật: xoá job cũ/không thấy lại + reconcile cloud (giữ marks) |
 
 Có `no_flow_overlap` chống chồng chéo. Windmill không chạy bù nhịp lỡ; mốc đầu
 tiên sau khi mở máy là data tươi lại. Các schedule cũ (`crawl_all`,
@@ -43,7 +44,8 @@ bash ở native mode.
 | Biến | Mặc định | Ý nghĩa |
 | --- | --- | --- |
 | JC_DATA_DIR / JC_DB_PATH | ./data | Vị trí SQLite, raw, lock |
-| JC_MAX_PAGES_ITVIEC/TOPCV/TOPDEV | 2/2/5 | Trang mỗi lượt quick (TopDev đa ngành → 9% job là IT) |
+| JC_QUICK_PAGES_ITVIEC/TOPCV/TOPDEV | 4/4/3 | Trang mỗi lượt quick (tăng từ 2 để bắt job mới) |
+| JC_MAX_PAGES_ITVIEC/TOPCV/TOPDEV | 2/2/5 | Trang mặc định khi chạy `all`; deep override 50/20/0 |
 | JC_DEEP_PAGES_ITVIEC/TOPCV/TOPDEV | 50/20/0 | Lượt sâu hằng ngày (`0` = tới last_page) |
 | JC_RAW_RETENTION_HOURS | 48 | TTL raw (0 = tắt dọn) |
 | JC_RAW_SWEEP_MINUTES | 15 | Giãn cách tối thiểu giữa 2 lần quét raw |
@@ -51,12 +53,12 @@ bash ở native mode.
 | JC_QUICK_DETAIL_BUDGET | 15 | (script/provision) map sang `JC_JOB_DETAIL_BUDGET` cho lượt quick |
 | JC_DETAIL_RECHECK_HOURS | 18 | Chỉ recheck chi tiết sau X giờ (phải < `JC_OPEN_CHECK_HOURS=24`) |
 | JC_RECHECK_BUDGET_ITVIEC/TOPCV/TOPDEV | 45/110/25 | Budget mỗi lượt `verify_open` (mỗi giờ) |
-| JC_COMPANY_ENRICH_BUDGET | 200 | Hồ sơ công ty làm giàu mỗi lượt (trước 90) |
+| JC_COMPANY_ENRICH_BUDGET | 300 | Hồ sơ công ty làm giàu mỗi lượt |
 | JC_COMMIT_BATCH | 50 | Số job/lần commit khi không cần Telegram từng job |
-| JC_COMPANY_ENRICH_BUDGET | 90 | Hồ sơ làm giàu mỗi lượt |
 | JC_PIPELINE_STALE_MINUTES | 1080 | Không có lượt OK trong X phút → cảnh báo (18h, hợp lịch 4 lượt/ngày) |
 | JC_COMPANIES_STALE_MINUTES | 1080 | Ngưỡng riêng cho pipeline companies |
 | JC_RUNNING_STALE_MINUTES | 60 | Lượt chưa kết thúc quá X phút → coi như treo |
+| JC_DETAIL_ERROR_RATE / MIN_ATTEMPTS | 0.25 / 20 | Health cảnh báo khi >25% detail lỗi trong 24h |
 | JC_TOPCV_SITEMAP_PAGES | 10 | Sub-sitemap mỗi lượt |
 | JC_TOPDEV_COMPANY_PAGES | 10 | Trang danh bạ TopDev mỗi lượt |
 | JC_OPEN_CHECK_HOURS | 24 | Hết bằng chứng "còn mở" |

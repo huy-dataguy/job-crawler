@@ -82,6 +82,7 @@ uv run job-crawler replay       # reparse raw evidence without network access
 uv run job-crawler health       # check freshness and pipeline health
 uv run job-crawler verify       # run a persisted-data boot gate
 uv run job-crawler raw-gc       # remove expired raw evidence
+uv run job-crawler prune        # remove jobs >30 days / not seen 7 days (keeps marks)
 ```
 
 See [docs/operations.md](docs/operations.md) for configuration, schedules, Neon sync, and troubleshooting. See [docs/security.md](docs/security.md) for private deployment setup.

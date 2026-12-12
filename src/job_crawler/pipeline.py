@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from . import companies_crawl, company_index, config, itviec, raw, relevance, store, topcv, topdev
 from .notifier import TelegramError, TelegramNotifier
@@ -253,6 +253,26 @@ def health_check(*, now: datetime | None = None,
                                "age_minutes": age})
             elif age > limit:
                 issues.append({"source": source, "reason": "stale", "age_minutes": age})
+
+        # Detail check (crawl + verify_open) lỗi nhiều là dấu hiệu anti-bot /
+        # schema drift, nhưng run vẫn có thể "success". Cảnh báo theo tỉ lệ.
+        cutoff = (now - timedelta(hours=config.DETAIL_ERROR_WINDOW_HOURS)).isoformat(
+            timespec="seconds")
+        for row in conn.execute(
+            "SELECT source,"
+            " count(*) FILTER (WHERE julianday(detail_attempted_at) >= julianday(?)) AS attempted,"
+            " count(*) FILTER (WHERE julianday(detail_attempted_at) >= julianday(?)"
+            "   AND detail_error IS NOT NULL AND detail_error != ''"
+            "   AND detail_error NOT LIKE '%HTTP 410%'"
+            "   AND detail_error NOT LIKE '%HTTP 404%') AS errors"
+            " FROM jobs GROUP BY source", (cutoff, cutoff)):
+            attempted = row["attempted"] or 0
+            errors = row["errors"] or 0
+            if (attempted >= config.DETAIL_ERROR_MIN_ATTEMPTS
+                    and errors / attempted > config.DETAIL_ERROR_RATE):
+                issues.append({
+                    "source": row["source"], "reason": "detail_errors",
+                    "detail": f"{errors}/{attempted} lỗi ({errors / attempted:.0%})"})
 
         # Cloud sync là mắt xích dễ chết âm thầm nhất: crawler vẫn xanh nhưng
         # web production đứng data. Đọc state do sync_neon.py ghi mỗi lượt.

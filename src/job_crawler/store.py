@@ -309,11 +309,13 @@ def finish_run(conn: sqlite3.Connection, run_id: int, *, status: str, pages: int
     _retry_locked(conn, operation)
 
 
-def prune(conn: sqlite3.Connection, *, keep_days: int, stale_days: int) -> int:
+def prune(conn: sqlite3.Connection, *, keep_days: int, stale_days: int,
+          delete_marks: bool = True) -> int:
     """Giữ DB gọn: xoá job đăng lâu hơn `keep_days` ngày (theo posted_at,
     fallback first_seen_at) và job không thấy lại trên nguồn sau `stale_days`
-    ngày (tin đã gỡ). Dọn kèm FTS + marks + company enrichment mồ côi, rồi
-    VACUUM để file DB thật sự nhỏ lại. Trả về số job đã xoá.
+    ngày (tin đã gỡ). Dọn kèm FTS; marks chỉ xoá khi `delete_marks=True`
+    (CLI dùng False để giữ sao/apply của chủ). Rồi VACUUM để file DB nhỏ lại.
+    Trả về số job đã xoá.
 
     So sánh thời gian qua julianday() để đúng với timestamp có offset (+07:00).
     """
@@ -332,8 +334,9 @@ def prune(conn: sqlite3.Connection, *, keep_days: int, stale_days: int) -> int:
     marks = [(r["source"], r["source_id"]) for r in rows]
     qm = ",".join("?" * len(rowids))
     conn.execute(f"DELETE FROM jobs_fts WHERE rowid IN ({qm})", rowids)
-    conn.executemany(
-        "DELETE FROM job_marks WHERE source=? AND source_id=?", marks)
+    if delete_marks:
+        conn.executemany(
+            "DELETE FROM job_marks WHERE source=? AND source_id=?", marks)
     conn.execute(f"DELETE FROM jobs WHERE rowid IN ({qm})", rowids)
     deleted = len(rowids)
     conn.commit()

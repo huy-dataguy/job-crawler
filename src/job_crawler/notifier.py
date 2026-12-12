@@ -109,7 +109,13 @@ def format_health_issues(issues: list[dict], *, recovered: bool = False) -> str:
     for issue in issues[:12]:
         reason = issue.get("reason") or "unknown"
         age = issue.get("age_minutes")
-        tail = f" · {int(age)} phút" if age is not None else ""
+        detail = issue.get("detail")
+        if detail:
+            tail = f" · {_text(str(detail))}"
+        elif age is not None:
+            tail = f" · {int(age)} phút"
+        else:
+            tail = ""
         lines.append(f"• <b>{_text(str(issue.get('source') or '?').upper())}</b>: "
                      f"{_text(reason)}{tail}")
     lines.extend(["", "Mở Windmill → Runs để xem log từng pipeline.", f"🕒 {_text(when)}"])

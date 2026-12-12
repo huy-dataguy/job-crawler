@@ -21,9 +21,9 @@ ADMIN = {"email": "admin@windmill.dev", "password": "changeme"}
 WORKSPACE = {"id": "jobcrawler", "name": "Job Crawler"}
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-QUICK = ('JC_MAX_PAGES_ITVIEC="${JC_QUICK_PAGES_ITVIEC:-2}" '
-         'JC_MAX_PAGES_TOPCV="${JC_QUICK_PAGES_TOPCV:-2}" '
-         'JC_MAX_PAGES_TOPDEV="${JC_QUICK_PAGES_TOPDEV:-2}" '
+QUICK = ('JC_MAX_PAGES_ITVIEC="${JC_QUICK_PAGES_ITVIEC:-4}" '
+         'JC_MAX_PAGES_TOPCV="${JC_QUICK_PAGES_TOPCV:-4}" '
+         'JC_MAX_PAGES_TOPDEV="${JC_QUICK_PAGES_TOPDEV:-3}" '
          'JC_JOB_DETAIL_BUDGET="${JC_QUICK_DETAIL_BUDGET:-15}"')
 DEEP = ('JC_JOB_DETAIL_BUDGET="${JC_DEEP_DETAIL_BUDGET:-100}" '
         'JC_COMMIT_BATCH="${JC_COMMIT_BATCH:-50}"')
@@ -48,10 +48,13 @@ SCRIPTS = {
     "crawl_all": ("(tuỳ chọn) Crawl tuần tự 3 nguồn — dùng để test tay",
                   ".venv/bin/job-crawler all 2>&1"),
     "sync_neon": ("Sync SQLite → Neon Postgres (production Vercel)",
-                  "timeout 280 .venv/bin/python scripts/sync_neon.py 2>&1"),
+                  "timeout 600 .venv/bin/python scripts/sync_neon.py 2>&1"),
     "companies": ("Làm giàu danh bạ công ty",
-                  'JC_COMPANY_ENRICH_BUDGET="${JC_COMPANY_ENRICH_BUDGET:-200}" '
+                  'JC_COMPANY_ENRICH_BUDGET="${JC_COMPANY_ENRICH_BUDGET:-300}" '
                   ".venv/bin/job-crawler companies 2>&1"),
+    "prune": ("Dọn job cũ/không thấy lại + reconcile cloud (giữ marks)",
+              ".venv/bin/job-crawler prune 2>&1 && "
+              ".venv/bin/python scripts/sync_neon.py --reconcile 2>&1"),
     "verify_open": ("Recheck open-state định kỳ giữ detail_checked_at tươi",
                     ".venv/bin/job-crawler recheck 2>&1"),
     "health": ("Watchdog: pipeline chết/treo/lỗi → Telegram",
@@ -64,9 +67,9 @@ SCRIPTS = {
 SCHEDULES = [
     # 4 lượt/ngày (giờ VN), lệch phút để không tranh lock/DB cùng lúc.
     # TopDev chạy trước vì API rẻ và trả job mới nhanh nhất.
-    ("crawl_topdev", "crawl_topdev", "0 0 9,12,14,16 * * *"),
-    ("crawl_itviec", "crawl_itviec", "0 2 9,12,14,16 * * *"),
-    ("crawl_topcv", "crawl_topcv", "0 4 9,12,14,16 * * *"),
+    ("crawl_topdev", "crawl_topdev", "0 0 9,12,14,16,18 * * *"),
+    ("crawl_itviec", "crawl_itviec", "0 2 9,12,14,16,18 * * *"),
+    ("crawl_topcv", "crawl_topcv", "0 4 9,12,14,16,18 * * *"),
     # Deep 1 lần/ngày, sau giờ cao điểm tối.
     ("deep_itviec", "deep_itviec", "0 0 5 * * *"),
     ("deep_topcv", "deep_topcv", "0 10 5 * * *"),
@@ -80,6 +83,9 @@ SCHEDULES = [
     # (:20) và health (:45).
     ("verify_open", "verify_open", "0 35 * * * *"),
     ("health_hour", "health", "0 45 * * * *"),
+    # Chủ nhật 06:50, sau companies 06:25 và health 06:45; tránh VACUUM lúc
+    # crawl/companies đang ghi.
+    ("prune_weekly", "prune", "0 50 6 * * 7"),
 ]
 # Schedule cũ (crawl_all 15') không còn dùng — tắt nếu workspace đã có.
 OBSOLETE_SCHEDULES = ["crawl_15min", "deep_daily", "companies_hour", "sync_15min", "health_10min"]

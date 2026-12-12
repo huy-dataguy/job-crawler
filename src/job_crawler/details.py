@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections import Counter
 from datetime import datetime, time as day_time, timedelta
 from difflib import SequenceMatcher
 from urllib.parse import urlparse
@@ -200,6 +201,7 @@ def verify_source(conn: sqlite3.Connection, source: str, *, budget: int | None =
                    detail_checked_at IS NOT NULL, detail_checked_at, relevance DESC, last_seen_at DESC
           LIMIT ?""", (source, f"-{config.DETAIL_RECHECK_HOURS} hours", budget)).fetchall()
     checked = opened = closed = errors = 0
+    reasons: Counter[str] = Counter()
     adapter = _detail_adapter(source)
     for row in rows:
         job = dict(row)
@@ -234,6 +236,7 @@ def verify_source(conn: sqlite3.Connection, source: str, *, budget: int | None =
             opened += detail["status"] == "open"
             closed += detail["status"] == "closed"
         except Exception as exc:
+            reasons[str(exc)[:80]] += 1
             gone = isinstance(exc, SourceError) and exc.status in (404, 410)
             if gone:
                 checked += 1
@@ -252,7 +255,9 @@ def verify_source(conn: sqlite3.Connection, source: str, *, budget: int | None =
             if isinstance(exc, SourceError) and exc.status in (403, 429):
                 break
         conn.commit()
-    return {"attempted": checked + errors, "checked": checked, "open": opened, "closed": closed, "errors": errors}
+    return {"attempted": checked + errors, "checked": checked, "open": opened,
+            "closed": closed, "errors": errors,
+            "error_reasons": dict(reasons.most_common(5))}
 
 
 def open_condition(alias: str = "jobs") -> str:

@@ -15,7 +15,7 @@ def main() -> None:
     signal.signal(signal.SIGTERM, stop)
     parser = argparse.ArgumentParser(description="Continuous Vietnam IT jobs and company discovery")
     parser.add_argument("target", nargs="?", default="all",
-                        choices=["all", *pipeline.SOURCES, "companies", "enrich", "recheck", "reindex", "replay", "migrate", "verify", "health", "telegram-test", "raw-gc"])
+                        choices=["all", *pipeline.SOURCES, "companies", "enrich", "recheck", "reindex", "replay", "migrate", "verify", "health", "telegram-test", "raw-gc", "prune"])
     args = parser.parse_args()
     if args.target == "verify":
         from .verification import verify
@@ -30,6 +30,7 @@ def main() -> None:
         from . import raw as _raw
         print(json.dumps(_raw.sweep(), ensure_ascii=False), flush=True)
         raise SystemExit(0)
+
 
     # Mỗi nguồn một lock riêng để 3 pipeline chạy song song được; SQLite WAL tự
     # serialize ghi. `all` vẫn dùng writer.lock toàn cục.
@@ -77,6 +78,16 @@ def main() -> None:
         elif args.target == "replay":
             from .replay import replay_jobs
             result = replay_jobs()
+        elif args.target == "prune":
+            conn = store.connect(config.DB_PATH)
+            try:
+                deleted = store.prune(conn, keep_days=config.KEEP_DAYS,
+                                      stale_days=config.STALE_DAYS,
+                                      delete_marks=False)
+            finally:
+                conn.close()
+            result = {"pruned": deleted, "keep_days": config.KEEP_DAYS,
+                      "stale_days": config.STALE_DAYS}
         elif args.target in pipeline.SOURCES:
             result = pipeline.run_source(args.target)
         else:

@@ -29,9 +29,9 @@ MAX_PAGES_TOPCV = int(os.environ.get("JC_MAX_PAGES_TOPCV", "2"))
 MAX_PAGES_TOPDEV = int(os.environ.get("JC_MAX_PAGES_TOPDEV", "5"))
 # Lượt 15 phút chỉ quét trang đầu (job mới luôn nằm đầu listing, sort theo
 # ngày đăng); deep hằng ngày quét đủ MAX_PAGES_* để bắt trượt sâu.
-QUICK_PAGES_ITVIEC = int(os.environ.get("JC_QUICK_PAGES_ITVIEC", "2"))
-QUICK_PAGES_TOPCV = int(os.environ.get("JC_QUICK_PAGES_TOPCV", "2"))
-QUICK_PAGES_TOPDEV = int(os.environ.get("JC_QUICK_PAGES_TOPDEV", "2"))
+QUICK_PAGES_ITVIEC = int(os.environ.get("JC_QUICK_PAGES_ITVIEC", "4"))
+QUICK_PAGES_TOPCV = int(os.environ.get("JC_QUICK_PAGES_TOPCV", "4"))
+QUICK_PAGES_TOPDEV = int(os.environ.get("JC_QUICK_PAGES_TOPDEV", "3"))
 # Raw = bằng chứng điều tra ngắn hạn: nén gzip + xoá quá TTL sau khi đã vào SQLite.
 RAW_RETENTION_HOURS = float(os.environ.get("JC_RAW_RETENTION_HOURS", "48"))
 # raw.sweep() quét toàn bộ raw dir — throttle để 3 pipeline không quét liên tục.
@@ -86,7 +86,7 @@ NOTIFY_MIN_RELEVANCE = int(os.environ.get("JC_NOTIFY_MIN_RELEVANCE", "40"))
 # --- Thư mục công ty (company_directory) ------------------------------------
 ITVIEC_COMPANY_PAGES = int(os.environ.get("JC_ITVIEC_COMPANY_PAGES", "120"))
 TOPCV_SITEMAP_PAGES = int(os.environ.get("JC_TOPCV_SITEMAP_PAGES", "10"))
-COMPANY_ENRICH_BUDGET = int(os.environ.get("JC_COMPANY_ENRICH_BUDGET", "200"))
+COMPANY_ENRICH_BUDGET = int(os.environ.get("JC_COMPANY_ENRICH_BUDGET", "300"))
 JOB_DETAIL_BUDGET = int(os.environ.get("JC_JOB_DETAIL_BUDGET", "60"))
 # Detail verification: only re-check a job after this many hours. Must stay
 # below OPEN_CHECK_HOURS so open evidence never expires between checks.
@@ -111,3 +111,7 @@ COMPANIES_STALE_MINUTES = int(os.environ.get("JC_COMPANIES_STALE_MINUTES", "1080
 RUNNING_STALE_MINUTES = int(os.environ.get("JC_RUNNING_STALE_MINUTES", "60"))
 # Sync SQLite → Neon chạy mỗi giờ; quá ngưỡng này coi như cloud đứng data.
 SYNC_STALE_MINUTES = int(os.environ.get("JC_SYNC_STALE_MINUTES", "35"))
+# Detail check (crawl/verify_open) lỗi nhiều trong cửa sổ này → health cảnh báo.
+DETAIL_ERROR_WINDOW_HOURS = int(os.environ.get("JC_DETAIL_ERROR_WINDOW_HOURS", "24"))
+DETAIL_ERROR_RATE = float(os.environ.get("JC_DETAIL_ERROR_RATE", "0.25"))
+DETAIL_ERROR_MIN_ATTEMPTS = int(os.environ.get("JC_DETAIL_ERROR_MIN_ATTEMPTS", "20"))
