@@ -298,6 +298,8 @@ function ProfileCard({ filters, set, onReset, t }: {
           onClick={() => set({ work_mode: filters.work_mode === "remote" ? "" : "remote" })}>{t("Remote")}</Chip>
         <Chip active={filters.city === "Hồ Chí Minh"}
           onClick={() => set({ city: filters.city === "Hồ Chí Minh" ? "" : "Hồ Chí Minh" })}>{t("TP.HCM")}</Chip>
+        <Chip active={filters.exp === "2"}
+          onClick={() => set({ exp: filters.exp === "2" ? "" : "2" })}>{t("≤2 years")}</Chip>
       </div>
     </div>
   );
@@ -406,6 +408,8 @@ function JobCard({ job: j, expanded, onToggle, onApply, onStar, onHide, t }: {
     : score >= 40 ? "border-amber/50 bg-amber-soft text-amber"
     : "border-line bg-paper text-faint";
   const roles = j.roles || [];
+  const roleLabels = new Set(roles.map((r) => ROLE_LABEL[r]).filter(Boolean));
+  const matched = (j.matched || []).filter((m) => !roleLabels.has(m));
   return (
     <article className={`soft-card rounded-2xl p-4 transition hover:border-line-deep ${j.hidden ? "opacity-50" : ""} ${j.applied ? "ring-1 ring-mint/30" : ""}`}>
       <div className="flex items-start gap-3">
@@ -448,10 +452,10 @@ function JobCard({ job: j, expanded, onToggle, onApply, onStar, onHide, t }: {
                 {ROLE_LABEL[r] || r}
               </span>
             ))}
-            {(j.matched || []).slice(0, 6).map((m) => (
+            {matched.slice(0, 6).map((m) => (
               <span key={m} className="px-2 py-0.5 rounded-full bg-paper border border-line text-[10.5px] text-slate">{m}</span>
             ))}
-            {!roles.length && !(j.matched || []).length && (
+            {!roles.length && !matched.length && (
               <span className="text-[11px] text-faint">{t("No matched skills yet")}</span>
             )}
           </div>
