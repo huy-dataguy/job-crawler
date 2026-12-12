@@ -1,12 +1,12 @@
-"""Lớp auth của API production (api/index.py): mọi request phải mang Bearer
-token hợp lệ của đúng ALLOWED_EMAIL, verify qua Supabase Auth. Test không đụng
-mạng thật — urlopen được thay bằng stub."""
+"""Auth API production: username/password → JWT nội bộ, rồi Bearer JWT."""
+import hashlib
 import importlib
-import json
 import sys
-import urllib.error
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
+import jwt
 import pytest
 from fastapi import HTTPException
 
@@ -15,118 +15,128 @@ sys.path.insert(0, str(REPO))
 
 api = importlib.import_module("api.index")
 
+SECRET = "test-session-secret-0123456789abcdef"
+USERNAME = "admin"
+PASSWORD = "correct-horse-battery-staple"
+SALT = b"0123456789abcdef"
+ITERS = 1000
 
-class _FakeResp:
-    def __init__(self, payload: dict):
-        self._payload = payload
 
-    def read(self):
-        return json.dumps(self._payload).encode()
+def _hash(pw: str = PASSWORD) -> str:
+    d = hashlib.pbkdf2_hmac("sha256", pw.encode(), SALT, ITERS)
+    return f"pbkdf2_sha256${ITERS}${SALT.hex()}${d.hex()}"
 
-    def __enter__(self):
-        return self
 
-    def __exit__(self, *args):
-        return False
+def _req(path: str = "/api/jobs"):
+    return SimpleNamespace(url=SimpleNamespace(path=path))
+
+
+def _token(username: str = USERNAME, *, secret: str = SECRET, ttl: int = 3600,
+           issuer: str = api.SESSION_ISSUER) -> str:
+    now = int(time.time())
+    return jwt.encode(
+        {"sub": username, "username": username, "iat": now, "exp": now + ttl,
+         "iss": issuer},
+        secret, algorithm="HS256")
 
 
 @pytest.fixture(autouse=True)
 def auth_env(monkeypatch):
-    monkeypatch.setenv("SUPABASE_URL", "https://fake.supabase.co")
-    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "pk-test")
-    monkeypatch.setenv("ALLOWED_EMAIL", "owner@gmail.com")
+    monkeypatch.setenv("AUTH_USERNAME", USERNAME)
+    monkeypatch.setenv("AUTH_PASSWORD_HASH", _hash())
+    monkeypatch.setenv("SESSION_SECRET", SECRET)
     monkeypatch.delenv("AUTH_DISABLED", raising=False)
     monkeypatch.delenv("VERCEL", raising=False)
-    api._TOKEN_CACHE.clear()
     yield
-    api._TOKEN_CACHE.clear()
-
-
-def _stub_urlopen(monkeypatch, email="owner@gmail.com"):
-    state = {"n": 0}
-
-    def fake(req, timeout=None):
-        state["n"] += 1
-        return _FakeResp({"email": email})
-
-    monkeypatch.setattr(api.urllib.request, "urlopen", fake)
-    return state
 
 
 def test_thieu_header_la_401():
     with pytest.raises(HTTPException) as e:
-        api.require_user(authorization="")
+        api.require_user(_req(), authorization="")
     assert e.value.status_code == 401
 
 
 def test_sai_scheme_la_401():
     with pytest.raises(HTTPException) as e:
-        api.require_user(authorization="Basic abcdef")
+        api.require_user(_req(), authorization="Basic abcdef")
     assert e.value.status_code == 401
 
 
-def test_token_dung_email_dung_tra_ve_email_va_an_cache(monkeypatch):
-    calls = _stub_urlopen(monkeypatch)
-    assert api.require_user(authorization="Bearer tok1") == "owner@gmail.com"
-    assert api.require_user(authorization="Bearer tok1") == "owner@gmail.com"
-    assert calls["n"] == 1  # lần 2 ăn cache, không gọi Supabase lần nữa
+def test_route_login_duoc_phep_khong_co_jwt():
+    assert api.require_user(_req("/api/auth/login"), authorization="") == "public"
 
 
-def test_email_so_va_hoa_khong_phan_biet(monkeypatch):
-    _stub_urlopen(monkeypatch, email="Owner@Gmail.com")
-    assert api.require_user(authorization="Bearer tok-case") == "owner@gmail.com"
+def test_jwt_dung_tra_ve_username():
+    assert api.require_user(_req(), authorization=f"Bearer {_token()}") == USERNAME
 
 
-def test_token_hop_le_nhung_sai_email_la_401(monkeypatch):
-    _stub_urlopen(monkeypatch, email="ai.khac@gmail.com")
+def test_jwt_sai_secret_la_401():
     with pytest.raises(HTTPException) as e:
-        api.require_user(authorization="Bearer tok2")
+        api.require_user(_req(), authorization=f"Bearer {_token(secret='wrong')}")
     assert e.value.status_code == 401
-    assert "không có quyền" in e.value.detail
-    assert "tok2" not in api._TOKEN_CACHE  # email sai không được cache
 
 
-def test_supabase_tu_choi_hoac_khong_tra_loi_thi_401(monkeypatch):
-    def boom(req, timeout=None):
-        raise urllib.error.HTTPError(req.full_url, 401, "unauthorized", {}, None)
-
-    monkeypatch.setattr(api.urllib.request, "urlopen", boom)
+def test_jwt_het_han_la_401():
     with pytest.raises(HTTPException) as e:
-        api.require_user(authorization="Bearer tok3")
-    assert e.value.status_code == 401  # fail-closed
+        api.require_user(_req(), authorization=f"Bearer {_token(ttl=-10)}")
+    assert e.value.status_code == 401
+
+
+def test_jwt_sai_issuer_la_401():
+    with pytest.raises(HTTPException) as e:
+        api.require_user(_req(), authorization=f"Bearer {_token(issuer='other')}")
+    assert e.value.status_code == 401
 
 
 def test_auth_disabled_chi_hieu_ngoai_vercel(monkeypatch):
-    calls = _stub_urlopen(monkeypatch)
     monkeypatch.setenv("AUTH_DISABLED", "1")
-    assert api.require_user(authorization="") == "local"  # dev máy cá nhân
+    assert api.require_user(_req(), authorization="") == "local"
     monkeypatch.setenv("VERCEL", "1")
     with pytest.raises(HTTPException):
-        api.require_user(authorization="")  # trên Vercel: luôn khóa
-    assert calls["n"] == 0
+        api.require_user(_req(), authorization="")
 
 
-def test_cache_het_han_thi_verify_lai(monkeypatch):
-    calls = _stub_urlopen(monkeypatch)
-    api.require_user(authorization="Bearer tok4")
-    api._TOKEN_CACHE["tok4"] = (0.0, "owner@gmail.com")  # ép hết hạn
-    api.require_user(authorization="Bearer tok4")
-    assert calls["n"] == 2
-
-
-def test_thieu_cau_hinh_thi_503_khong_lo(monkeypatch):
-    monkeypatch.delenv("SUPABASE_URL")
+def test_thieu_session_secret_thi_503(monkeypatch):
+    monkeypatch.delenv("SESSION_SECRET")
     with pytest.raises(HTTPException) as e:
-        api.require_user(authorization="Bearer tok5")
+        api.require_user(_req(), authorization="Bearer anything")
     assert e.value.status_code == 503
 
 
-def test_sync_tu_choi_chay_khi_thieu_allowed_email(monkeypatch):
-    # RLS là lớp bảo vệ dữ liệu trên cloud — sync phải fail to receive khi
-    # không biết email chủ, đừng để chạy mà quên khóa.
-    monkeypatch.setenv("SUPABASE_DB_URL", "postgresql://x")
-    monkeypatch.delenv("ALLOWED_EMAIL", raising=False)
-    sys.path.insert(0, str(REPO / "scripts"))
-    sync = importlib.import_module("sync_supabase")
-    with pytest.raises(SystemExit):
-        sync.main()
+def test_login_dung_cap_jwt(monkeypatch):
+    monkeypatch.setattr(api.time, "sleep", lambda *_: None)
+    out = api.auth_login(api.LoginIn(username=USERNAME, password=PASSWORD))
+    assert out["username"] == USERNAME
+    payload = jwt.decode(out["token"], SECRET, algorithms=["HS256"],
+                         issuer=api.SESSION_ISSUER)
+    assert payload["username"] == USERNAME
+    assert payload["exp"] > time.time()
+
+
+def test_login_sai_username_la_401(monkeypatch):
+    monkeypatch.setattr(api.time, "sleep", lambda *_: None)
+    with pytest.raises(HTTPException) as e:
+        api.auth_login(api.LoginIn(username="khac", password=PASSWORD))
+    assert e.value.status_code == 401
+
+
+def test_login_sai_password_la_401(monkeypatch):
+    monkeypatch.setattr(api.time, "sleep", lambda *_: None)
+    with pytest.raises(HTTPException) as e:
+        api.auth_login(api.LoginIn(username=USERNAME, password="sai"))
+    assert e.value.status_code == 401
+
+
+def test_login_thieu_cau_hinh_la_503(monkeypatch):
+    monkeypatch.delenv("AUTH_PASSWORD_HASH")
+    with pytest.raises(HTTPException) as e:
+        api.auth_login(api.LoginIn(username=USERNAME, password=PASSWORD))
+    assert e.value.status_code == 503
+
+
+def test_hash_hong_la_401_chu_khong_500(monkeypatch):
+    monkeypatch.setattr(api.time, "sleep", lambda *_: None)
+    monkeypatch.setenv("AUTH_PASSWORD_HASH", "khong-phai-dinh-dang")
+    with pytest.raises(HTTPException) as e:
+        api.auth_login(api.LoginIn(username=USERNAME, password=PASSWORD))
+    assert e.value.status_code == 401

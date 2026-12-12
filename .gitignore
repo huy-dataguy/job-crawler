@@ -10,3 +10,11 @@ frontend/dist/
 .vercel/
 .vercel
 frontend/node_modules/
+.neon
+node_modules/
+
+# Vercel Python build artifacts
+.python-version
+.vercel_python_packages/
+_uv/
+build/

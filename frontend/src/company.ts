@@ -1,4 +1,4 @@
-// Quy mô công ty (bucket) + màu đại diện — dùng chung Inbox / FilterBar / Công ty
+// Quy mô công ty (bucket) + màu đại diện — dùng chung Jobs / Công ty
 // để cùng 1 công ty luôn hiện cùng màu ở mọi nơi.
 export const BUCKETS = ["<50", "50-100", "101-150", "151-300", "301-1000", "1000+"] as const;
 

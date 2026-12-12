@@ -6,7 +6,7 @@ import sqlite3
 import time
 from datetime import datetime
 
-from . import companies_crawl, config, itviec, raw, relevance, store, topcv, topdev
+from . import companies_crawl, company_index, config, itviec, raw, relevance, store, topcv, topdev
 from .notifier import TelegramError, TelegramNotifier
 from . import details
 
@@ -126,7 +126,9 @@ def run_source(name: str, *, notifier: TelegramNotifier | None = None,
         stage = "details"
         detail_result = details.verify_source(conn, name, budget=detail_budget)
         stage = "companies"
+        company_index.link_jobs(conn)
         companies_crawl.classify_profiles(conn, source=name)
+        company_index.maybe_rebuild_groups(conn)
         companies_crawl.refresh_hiring_flags(conn, name, seen_slugs)
         conn.commit()
         pruned = 0  # retain history and marks; age/status are serving filters
@@ -199,8 +201,7 @@ def run_companies(*, harvest: bool = True) -> dict:
             r.get("companies", r.get("rows_touched", 0))
             for r in results.values() if isinstance(r, dict))
         companies_crawl.classify_profiles(conn)
-        for source in SOURCES:
-            companies_crawl.refresh_hiring_flags(conn, source, set())
+        results["reindex"] = company_index.rebuild(conn)
         partial = any(isinstance(r, dict) and (r.get("error") or r.get("fetch_errors") or r.get("subs_failed"))
                       for r in results.values())
         store.finish_run(conn, run_id, status="partial" if partial else "ok", pages=0, found=found,
@@ -252,6 +253,22 @@ def health_check(*, now: datetime | None = None,
                                "age_minutes": age})
             elif age > limit:
                 issues.append({"source": source, "reason": "stale", "age_minutes": age})
+
+        # Cloud sync là mắt xích dễ chết âm thầm nhất: crawler vẫn xanh nhưng
+        # web production đứng data. Đọc state do sync_neon.py ghi mỗi lượt.
+        state_path = config.DATA_DIR / "neon_sync_state.json"
+        if not state_path.exists():
+            issues.append({"source": "neon_sync", "reason": "never_run"})
+        else:
+            try:
+                last_sync = datetime.fromisoformat(
+                    json.loads(state_path.read_text()).get("last_sync", ""))
+                age = (now - last_sync).total_seconds() / 60
+                if age > config.SYNC_STALE_MINUTES:
+                    issues.append({"source": "neon_sync", "reason": "stale",
+                                   "age_minutes": age})
+            except (ValueError, TypeError, KeyError):
+                issues.append({"source": "neon_sync", "reason": "invalid_state"})
 
         signature = json.dumps(sorted((i["source"], i["reason"]) for i in issues))
         prev = conn.execute("SELECT value FROM harvest_meta WHERE key='health:last_alert'").fetchone()

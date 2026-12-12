@@ -20,6 +20,9 @@ type Company = {
   it_evidence: string | null;
   completeness: number;
   enrichment_error: string | null;
+  company_key: string;
+  sources: string[];
+  profile_count: number;
   source: string;
   company: string;
   company_slug: string | null;
@@ -78,7 +81,7 @@ async function get<T>(url: string): Promise<T> {
 }
 
 // "Hunt via company": choose size → choose company → xem ngay họ hiring vị trí
-// gì → nhảy thẳng vào Inbox lọc sẵn. Mặc định chỉ hiện companies hiring.
+// gì → nhảy thẳng vào Jobs lọc sẵn. Mặc định chỉ hiện companies hiring.
 export default function Companies({ city, onFilterCompany }: { city: string; onFilterCompany?: (c: Company) => void }) {
   const [q, setQ] = useState("");
   const [source, setSource] = useState("");
@@ -89,11 +92,11 @@ export default function Companies({ city, onFilterCompany }: { city: string; onF
   const [missingMode, setMissingMode] = useState<"all" | "any">("all");
   const [toolsOpen, setToolsOpen] = useState(false);
   const [page, setPage] = useState(1);
-  // Card đang mở sống trong URL (?co=source:slug) — Back from Inbox keeps
-  // detail card, share direct link to 1 companies được.
+  // Card đang mở sống trong URL (?co=company_key) — Back from Jobs keeps
+  // detail card, share direct link to 1 company group được.
   const [searchParams, setSearchParams] = useSearchParams();
   const openCo = searchParams.get("co");
-  const coKey = (c: Company) => `${c.source}:${c.company_slug || c.company}`;
+  const coKey = (c: Company) => c.company_key;
   const toggleCo = (key: string) => {
     const sp = new URLSearchParams(searchParams);
     if (openCo === key) sp.delete("co"); else sp.set("co", key);
@@ -143,12 +146,12 @@ export default function Companies({ city, onFilterCompany }: { city: string; onF
       <SectionHead eyebrow="HUNT VIA COMPANY" title={<>Choose a company, see <em className="accent-italic">what they are hiring</em>.</>} />
       <p className="text-slate text-[15px] max-w-2xl -mt-1">
         Second hunting method: choose a suitable headcount, inspect open roles,
-        then jump to Inbox filtered by that company.
+        then jump to Jobs filtered by that company.
       </p>
 
       {/* KPI */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <Kpi label="Company profiles by source" value={stats.data?.total ?? "–"} sub={`${stats.data?.by_source.map(s=>`${s.source} ${s.n}`).join(" · ") || ""}`} />
+        <Kpi label="Company groups" value={stats.data?.total ?? "–"} sub={`${stats.data?.by_source.map(s=>`${s.source} ${s.n}`).join(" · ") || ""}`} />
         <Kpi label="Has size" value={stats.data?.enriched ?? "–"} sub={`${coverage}% coverage`} />
         <Kpi label="Hiring" value={stats.data?.hiring ?? "–"} sub="has verified open jobs" accent />
         <Kpi label="Has IT signal / tech" value={stats.data?.it_profiles ?? "–"} sub={`${stats.data?.websites ?? 0} website · ${stats.data?.addresses ?? 0} address`} />
@@ -253,7 +256,11 @@ export default function Companies({ city, onFilterCompany }: { city: string; onF
                 <article onClick={()=>toggleCo(key)}
                   className={`soft-card rounded-2xl p-4 flex flex-col gap-2.5 cursor-pointer transition-all hover:-translate-y-0.5 ${isExp ? "ring-2 ring-peri/40" : ""}`}>
                   <div className="flex items-center gap-2">
-                    <span className={`w-2 h-2 rounded-full shrink-0 ${SOURCE_DOT[c.source] || "bg-faint"}`} title={c.source} />
+                    <span className="flex gap-0.5 shrink-0" title={c.sources?.join(", ") || c.source}>
+                      {(c.sources?.length ? c.sources : [c.source]).map((src) => (
+                        <span key={src} className={`w-2 h-2 rounded-full ${SOURCE_DOT[src] || "bg-faint"}`} />
+                      ))}
+                    </span>
                     <h3 className="font-bold text-[15px] truncate flex-1">{c.company}</h3>
                     {!!c.is_hiring && <span className="px-1.5 py-0.5 rounded-md bg-mint-soft text-mint text-[10px] font-bold shrink-0">HIRING</span>}
                   </div>
@@ -311,7 +318,7 @@ export default function Companies({ city, onFilterCompany }: { city: string; onF
       )}
       <p className="font-mono text-[11px] text-faint">
         {city && "Province/matching by company address or location of collected open jobs. "}
-        Directory accumulated from ITviec sitemap, TopCV and TopDev directory; companies may overlap across sources. Profiles enriched continuously within budget; empty fields mean no data. Cannot claim full coverage of all Vietnamese companies.
+        One company group merges matching profiles from ITviec, TopCV and TopDev; headcount is the newest available value. Jobs and headcount use the same company key, so the job count here always matches the Jobs list. Profiles enriched continuously within budget; empty fields mean no data. Cannot claim full coverage of all Vietnamese companies.
       </p>
     </div>
   );
@@ -320,11 +327,11 @@ export default function Companies({ city, onFilterCompany }: { city: string; onF
 function CompanyDetail({ company: c, city, onFilterCompany }: { company: Company; city: string; onFilterCompany?: (c: Company) => void }) {
   const qc = useQueryClient();
   const jobs = useQuery({
-    queryKey: ["company-jobs", c.source, c.company, c.detail_url, city],
+    queryKey: ["company-jobs", c.company_key, city],
     queryFn: async () => {
       const p = new URLSearchParams({
-        company: c.company, company_url: c.detail_url || "", source: c.source, city,
-        limit: "10", sort: "relevance", relevance_min: "0", since_hours: "0",
+        company_key: c.company_key, city,
+        limit: "10", sort: "posted", since_hours: "0",
         show_hidden: "1",
       });
       const r = await apiFetch(`/api/jobs?${p.toString()}`);
@@ -335,7 +342,7 @@ function CompanyDetail({ company: c, city, onFilterCompany }: { company: Company
   });
   const mark = async (j: JobLite, patch: { viewed?: number; applied?: number; starred?: number }) => {
     await markJob(j.source, j.source_id, patch);
-    qc.invalidateQueries({ queryKey: ["company-jobs", c.source, c.company, c.detail_url, city] });
+    qc.invalidateQueries({ queryKey: ["company-jobs", c.company_key, city] });
   };
   const openJob = (j: JobLite, apply = false) => {
     window.open(j.url, "_blank", "noopener,noreferrer");
@@ -365,7 +372,7 @@ function CompanyDetail({ company: c, city, onFilterCompany }: { company: Company
         <div className="flex items-baseline justify-between mb-1.5">
           <h4 className="font-bold text-sm">Open jobs <span className="font-mono text-xs text-faint">{jobs.data?.total ?? ""}</span></h4>
           <button onClick={()=>onFilterCompany?.(c)} disabled={!c.job_count}
-            className="px-2.5 py-1 rounded-full bg-peri text-white text-xs font-semibold hover:bg-peri-deep disabled:opacity-40 disabled:cursor-not-allowed">xem trong Inbox →</button>
+            className="px-2.5 py-1 rounded-full bg-peri text-white text-xs font-semibold hover:bg-peri-deep disabled:opacity-40 disabled:cursor-not-allowed">xem trong Jobs →</button>
         </div>
         {jobs.isPending ? <div className="font-mono text-xs text-faint">loading…</div> :
          !jobs.data?.jobs.length ? <p className="text-sm text-faint">No open jobs for this company.</p> : (
@@ -373,7 +380,6 @@ function CompanyDetail({ company: c, city, onFilterCompany }: { company: Company
             {jobs.data.jobs.map(j=>(
               <li key={`${j.source}-${j.source_id}`} className="flex items-center gap-2 px-3 py-2 text-sm hover:bg-paper/70">
                 <a href={j.url} target="_blank" rel="noreferrer" className="flex-1 min-w-0 truncate font-medium hover:text-peri-deep">{j.title}</a>
-                {!!j.relevance && j.relevance >= 40 && <span className={`px-1.5 rounded-md text-[10px] font-bold shrink-0 ${j.relevance >= 70 ? "bg-mint-soft text-mint" : "bg-peri-soft text-peri-deep"}`}>{j.relevance}%</span>}
                 {j.salary && j.salary !== "N/A" && <span className="font-mono text-xs text-amber shrink-0 hidden sm:inline">{j.salary}</span>}
                 {j.level && <span className="text-xs text-faint shrink-0 hidden md:inline">{j.level}</span>}
                 <span className="flex items-center gap-1 shrink-0">

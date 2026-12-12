@@ -224,6 +224,22 @@ def _sync_fts(conn: sqlite3.Connection, rowid: int, job: dict) -> None:
     )
 
 
+def _company_key_for(conn: sqlite3.Connection, job: dict) -> str | None:
+    """Resolve the canonical company key at write time when a profile exists."""
+    try:
+        row = conn.execute(
+            """SELECT company_key FROM company_directory
+               WHERE source=? AND company_key IS NOT NULL
+                 AND ((? IS NOT NULL AND detail_url=?) OR name=?)
+               ORDER BY CASE WHEN detail_url=? THEN 0 ELSE 1 END
+               LIMIT 1""",
+            (job["source"], job.get("company_url"), job.get("company_url"),
+             job.get("company"), job.get("company_url"))).fetchone()
+        return row[0] if row else None
+    except sqlite3.OperationalError:
+        return None
+
+
 def upsert_job(conn: sqlite3.Connection, job: dict) -> str:
     """INSERT hoặc UPDATE last_seen. Trả về 'new' | 'updated'."""
     ts = now_iso()
@@ -239,6 +255,10 @@ def upsert_job(conn: sqlite3.Connection, job: dict) -> str:
             vals,
         )
         _sync_fts(conn, int(cur.lastrowid), job)
+        key = _company_key_for(conn, job)
+        if key:
+            conn.execute("UPDATE jobs SET company_key=? WHERE source=? AND source_id=?",
+                         (key, job["source"], job["source_id"]))
         return "new"
     # A sparse company/listing record must never erase richer verified detail.
     updates = []
@@ -255,6 +275,10 @@ def upsert_job(conn: sqlite3.Connection, job: dict) -> str:
         f"UPDATE jobs SET {', '.join(updates)}, last_seen_at=?, seen_count=seen_count+1"
         " WHERE source=? AND source_id=?",
         values + [ts, job["source"], job["source_id"]])
+    key = _company_key_for(conn, job)
+    if key:
+        conn.execute("UPDATE jobs SET company_key=? WHERE source=? AND source_id=?",
+                     (key, job["source"], job["source_id"]))
     current = dict(conn.execute("SELECT * FROM jobs WHERE rowid=?", (cur[0],)).fetchone())
     _sync_fts(conn, int(cur[0]), current)
     return "updated"

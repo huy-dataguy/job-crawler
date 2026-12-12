@@ -1,4 +1,4 @@
-import { supabase, authToken } from "./auth";
+import { authToken, signOut } from "./auth";
 
 export type Meta = {
   sources: string[];
@@ -56,6 +56,7 @@ export type Job = {
   company_size_raw: string | null;
   company_bucket: string | null;
   company_num_employees: string | null;
+  company_key: string | null;
 };
 
 export type Stats = {
@@ -90,27 +91,24 @@ export type Filters = {
   sort: string;
   show_hidden: number;
   company_size: string;
-  relevance_min: number;
   mark: MarkState;
-  company: string;
-  company_url: string; // URL hồ sơ nguồn — khớp job khi tên công ty khác directory
+  company_key: string; // khóa công ty chuẩn — cùng khóa với company card
   role: string; // "de,backend,fullstack,ds" — hướng ứng tuyển, rỗng = mọi ngành
   first_seen_hours: number; // crawler phát hiện trong N giờ qua (0 = tất cả)
   first_seen_today: number; // crawler phát hiện trong ngày hôm nay (giờ VN)
 };
 
-// Inbox mặc định = đúng bài toán săn việc: 4 hướng ứng tuyển (DE chính +
-// Backend/Fullstack/DS) · ≤2 năm KN · còn mở · 14 ngày gần nhất · chưa xem ·
-// xếp theo độ khớp CV.
+// Jobs mặc định = toàn bộ job IT còn mở, mới đăng trước. Không lọc theo CV,
+// không giới hạn hướng ứng tuyển / kinh nghiệm / trạng thái review.
 export const DEFAULT_FILTERS: Filters = {
-  q: "", source: "", category: "", exp: "2", tag: "", skill: "", level: "",
-  salary_min: 0, it_only: 1, since_hours: 336, sort: "auto", show_hidden: 0,
-  company_size: "", relevance_min: 0, mark: "unseen", company: "",
-  company_url: "", status: "open", city: "", work_mode: "",
-  role: "de,backend,fullstack,ds", first_seen_hours: 0, first_seen_today: 0,
+  q: "", source: "", category: "", exp: "", tag: "", skill: "", level: "",
+  salary_min: 0, it_only: 1, since_hours: 0, sort: "posted", show_hidden: 0,
+  company_size: "", mark: "all", company_key: "",
+  status: "open", city: "", work_mode: "",
+  role: "", first_seen_hours: 0, first_seen_today: 0,
 };
 
-const NUM_KEYS = new Set(["salary_min", "it_only", "since_hours", "show_hidden", "relevance_min", "first_seen_hours", "first_seen_today"]);
+const NUM_KEYS = new Set(["salary_min", "it_only", "since_hours", "show_hidden", "first_seen_hours", "first_seen_today"]);
 
 export function parseFilters(sp: URLSearchParams): { filters: Filters; page: number } {
   const f = { ...DEFAULT_FILTERS };
@@ -131,32 +129,16 @@ export function serializeFilters(f: Filters, page: number): string {
   return sp.toString();
 }
 
-/** Bộ lọc khi nhảy từ Công ty → Inbox: bỏ giới hạn hàng đợi (hướng/KN/đã xem)
- *  để mọi việc còn mở của công ty đều hiện, khớp với danh sách trong card. */
-export function companyInboxFilters(
-  c: { company: string; source: string; detail_url?: string | null },
-  city: string,
-): Filters {
+/** Bộ lọc khi nhảy từ Công ty → Jobs: dùng đúng company_key của card,
+ *  nên danh sách job luôn khớp với job_count hiển thị. */
+export function companyJobsFilters(c: { company_key: string }, city: string): Filters {
   return {
     ...DEFAULT_FILTERS,
     city,
-    company: c.company,
-    company_url: c.detail_url || "",
-    source: c.source,
-    role: "",
-    exp: "",
+    company_key: c.company_key,
     mark: "all",
-    since_hours: 0,
-    relevance_min: 0,
   };
 }
-
-export const MY_ROLES: { slug: string; name: string; desc: string; main?: boolean }[] = [
-  { slug: "de", name: "Data Engineer", desc: "lakehouse · ETL · pipeline", main: true },
-  { slug: "backend", name: "Backend", desc: "API · Node.js" },
-  { slug: "fullstack", name: "Fullstack", desc: "React · Node.js" },
-  { slug: "ds", name: "Data Science", desc: "ML · AI" },
-];
 
 /** fetch kèm Bearer token của phiên đăng nhập. 401 → signOut ngay để
  *  AuthGate quay về màn đăng nhập thay vì để các query chết treo. */
@@ -166,7 +148,7 @@ export async function apiFetch(url: string, init?: RequestInit): Promise<Respons
   if (token) headers.set("Authorization", `Bearer ${token}`);
   const r = await fetch(url, { ...init, headers });
   if (r.status === 401) {
-    supabase?.auth.signOut();
+    signOut();
     throw new Error(`401 ${url}`);
   }
   return r;
@@ -189,14 +171,12 @@ export function filterParams(f: Filters): string {
   p.set("salary_min", String(f.salary_min || "0"));
   p.set("show_hidden", String(f.show_hidden ?? 0));
   if (f.company_size) p.set("company_size", f.company_size);
-  if (f.sort && f.sort !== "auto") p.set("sort", f.sort);
-  if (f.relevance_min) p.set("relevance_min", String(f.relevance_min));
+  if (f.sort && f.sort !== "posted") p.set("sort", f.sort);
   if (f.mark && f.mark !== "all") p.set("mark", f.mark);
-  if (f.company) p.set("company", f.company);
-  if (f.company_url) p.set("company_url", f.company_url);
+  if (f.company_key) p.set("company_key", f.company_key);
   for (const [k, v] of Object.entries(f)) {
     if (["it_only", "since_hours", "salary_min", "sort", "show_hidden", "company_size",
-         "relevance_min", "mark", "company", "company_url"].includes(k)) continue;
+         "mark", "company_key"].includes(k)) continue;
     if (v) p.set(k, String(v));
   }
   return p.toString();

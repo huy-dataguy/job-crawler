@@ -1,10 +1,10 @@
 [Unit]
-Description=Job crawler — sync SQLite local lên Supabase (production Vercel)
+Description=Job crawler — sync SQLite local lên Neon Postgres (production Vercel)
 After=network-online.target
 
 [Service]
 WorkingDirectory=@REPO_DIR@
-ExecStart="@REPO_DIR@/.venv/bin/python" scripts/sync_supabase.py
+ExecStart="@REPO_DIR@/.venv/bin/python" scripts/sync_neon.py
 EnvironmentFile=@REPO_DIR@/.env
 Type=oneshot
 Nice=10

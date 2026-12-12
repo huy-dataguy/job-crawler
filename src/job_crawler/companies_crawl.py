@@ -69,6 +69,8 @@ CREATE INDEX IF NOT EXISTS idx_company_dir_name ON company_directory (name);
 def ensure_directory_tables(conn: sqlite3.Connection) -> None:
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='company_directory'").fetchone():
         raise RuntimeError("Run job-crawler migrate first")
+    from .company_index import ensure_schema
+    ensure_schema(conn)
 
 
 def _now() -> str:
@@ -89,30 +91,36 @@ def upsert_directory(conn: sqlite3.Connection, *, source: str, slug: str,
                      hiring: bool | None = None) -> None:
     """Thêm/cập nhật 1 công ty. Tên chỉ đè khi bản ghi chưa có tên chính xác
     (name_exact=0) — tránh slug không dấu phá tên có dấu đã bóc được."""
+    from .company_index import company_key, mark_dirty
     ts = _now()
     cur = conn.execute(
-        "SELECT name_exact FROM company_directory WHERE source=? AND slug=?",
+        "SELECT name, name_exact FROM company_directory WHERE source=? AND slug=?",
         (source, slug)).fetchone()
     if cur is None:
         conn.execute(
             """INSERT INTO company_directory
                  (source, slug, company_id, name, name_exact, detail_url,
-                  is_hiring, first_seen_at, last_seen_at)
-               VALUES (?,?,?,?,?,?,?, ?, ?)""",
+                  company_key, is_hiring, first_seen_at, last_seen_at)
+               VALUES (?,?,?,?,?,?,?,?, ?, ?)""",
             (source, slug, company_id, name, 1 if name_exact else 0,
-             detail_url, 1 if hiring else 0, ts, ts))
+             detail_url, company_key(name, slug), 1 if hiring else 0, ts, ts))
+        mark_dirty(conn)
         return
     keep_name = cur["name_exact"] == 1 and not name_exact
+    final_name = cur["name"] if keep_name else name
+    if final_name != cur["name"]:
+        mark_dirty(conn)
     conn.execute(
         f"""UPDATE company_directory SET
-              name = CASE WHEN ? THEN name ELSE ? END,
+              name = ?,
+              company_key = ?,
               name_exact = MAX(name_exact, ?),
               detail_url = COALESCE(?, detail_url),
               company_id = COALESCE(?, company_id),
               is_hiring = CASE WHEN ? IS NULL THEN is_hiring ELSE ? END,
               last_seen_at = ?
             WHERE source=? AND slug=?""",
-        (1 if keep_name else 0, name, 1 if name_exact else 0,
+        (final_name, company_key(final_name, slug), 1 if name_exact else 0,
          detail_url, company_id,
          None if hiring is None else 1, 1 if hiring else 0,
          ts, source, slug))
@@ -149,20 +157,18 @@ def link_job_company(conn: sqlite3.Connection, *, source: str,
     upsert_directory(conn, source=source, slug=slug, name=company,
                      detail_url=company_url, company_id=cid,
                      name_exact=True, hiring=True)
+    from .company_index import company_key as _company_key
+    conn.execute(
+        "UPDATE jobs SET company_key=? WHERE source=? AND (company_url=? OR company=?)",
+        (_company_key(company, slug), source, company_url, company))
     return slug
 
 
 def refresh_hiring_flags(conn: sqlite3.Connection, source: str,
                          seen_slugs: set[str]) -> None:
     """Derive hiring from retained, fresh open evidence; discovery may be partial."""
-    from .details import open_condition
-    conn.execute(
-        "UPDATE company_directory SET is_hiring=0 WHERE source=? AND is_hiring=1",
-        (source,))
-    conn.execute("UPDATE company_directory SET is_hiring=1 WHERE source=? AND EXISTS ("
-                 "SELECT 1 FROM jobs WHERE jobs.source=company_directory.source AND "
-                 "(jobs.company_url=company_directory.detail_url OR jobs.company=company_directory.name) AND "
-                 + open_condition() + ")", (source,))
+    from .company_index import refresh_hiring_flags as refresh_keyed
+    refresh_keyed(conn, source, seen_slugs)
 
 
 # ---------- harvest: topcv (sitemap — đầy đủ) ------------------------------
@@ -454,6 +460,9 @@ def classify_profiles(conn: sqlite3.Connection, *, source: str | None = None) ->
         if status != row["it_status"] or evidence != row["it_evidence"]:
             changes.append((status,evidence,row["source"],row["slug"]))
     conn.executemany("UPDATE company_directory SET it_status=?,it_evidence=? WHERE source=? AND slug=?", changes)
+    if changes:
+        from .company_index import mark_dirty
+        mark_dirty(conn)
     conn.commit()
 
 
@@ -518,5 +527,9 @@ def enrich_missing(conn: sqlite3.Connection, *, budget: int | None = None) -> di
                           r['source'],r['slug']))
             if isinstance(exc,SourceError) and exc.status in (403,429):
                 blocked_sources.add(r['source'])
+        conn.commit()
+    if done:
+        from .company_index import mark_dirty
+        mark_dirty(conn)
         conn.commit()
     return {'budget':budget,'attempted':done+errors,'enriched':done,'fetch_errors':errors,'jobs_ingested':jobs_ingested}

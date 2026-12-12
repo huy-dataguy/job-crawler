@@ -30,7 +30,7 @@ def migrate(path: Path) -> dict:
     if path.exists():
         with sqlite3.connect(path) as old:
             version = old.execute("PRAGMA user_version").fetchone()[0]
-            if version >= 5:
+            if version >= 6:
                 try:
                     old.execute("PRAGMA busy_timeout=60000")
                     old.execute("PRAGMA journal_mode=WAL")
@@ -67,7 +67,14 @@ def migrate(path: Path) -> dict:
             mcols = {r[1] for r in conn.execute("PRAGMA table_info(job_marks)")}
             if "starred" not in mcols:
                 conn.execute("ALTER TABLE job_marks ADD COLUMN starred INTEGER NOT NULL DEFAULT 0")
-            conn.execute("PRAGMA user_version=5")
+            conn.execute("PRAGMA user_version=6")
     finally:
         conn.close()
-    return {"version": 5, "changed": True, "backup": str(backup) if backup else None}
+    # v6: một company_key chuẩn cho mọi job/profile + bảng company_groups.
+    from . import company_index
+    conn = store.connect(path)
+    try:
+        company_index.rebuild(conn)
+    finally:
+        conn.close()
+    return {"version": 6, "changed": True, "backup": str(backup) if backup else None}

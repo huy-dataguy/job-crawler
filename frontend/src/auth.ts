@@ -1,83 +1,88 @@
-import { useEffect, useRef, useState } from "react";
-import { createClient } from "@supabase/supabase-js";
-import type { Session } from "@supabase/supabase-js";
-
-const url = import.meta.env.VITE_SUPABASE_URL as string | undefined;
-const key = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined;
-export const ALLOWED_EMAIL = String(import.meta.env.VITE_ALLOWED_EMAIL || "").toLowerCase();
-
-// null khi bản build thiếu cấu hình — AuthGate hiện lỗi hướng dẫn, không treo.
-export const supabase = url && key ? createClient(url, key) : null;
-export const authConfigError =
-  !url || !key
-    ? "Build is missing VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY — see docs/security.md."
-    : null;
+import { useEffect, useState } from "react";
 
 export type AuthState =
   | { status: "loading" }
   | { status: "signedout" }
-  | { status: "denied"; email: string }
-  | { status: "ok"; email: string };
+  | { status: "ok"; username: string };
 
-/** Access token cho Authorization header; null khi chưa đăng nhập. */
-export async function authToken(): Promise<string | null> {
-  if (!supabase) return null;
-  const { data } = await supabase.auth.getSession();
-  return data.session?.access_token ?? null;
+type StoredSession = { token: string; username: string; exp: number };
+
+const SESSION_KEY = "jc_session_v1";
+
+function readSession(): StoredSession | null {
+  try {
+    const raw = localStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const s = JSON.parse(raw) as StoredSession;
+    if (!s?.token || !s?.username || !s?.exp || s.exp * 1000 <= Date.now()) {
+      localStorage.removeItem(SESSION_KEY);
+      return null;
+    }
+    return s;
+  } catch {
+    localStorage.removeItem(SESSION_KEY);
+    return null;
+  }
+}
+
+/** Token cho Authorization header; null khi chưa đăng nhập / hết hạn. */
+export function authToken(): string | null {
+  return readSession()?.token ?? null;
+}
+
+/** Đăng nhập username/password, lưu JWT nội bộ 12h. */
+export async function login(
+  username: string,
+  password: string,
+): Promise<StoredSession> {
+  const r = await fetch("/api/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password }),
+  });
+  if (!r.ok) {
+    let detail = "";
+    try {
+      detail = String((await r.json())?.detail || "");
+    } catch {
+      /* body không phải JSON */
+    }
+    throw new Error(detail || "Sai tài khoản hoặc mật khẩu");
+  }
+  const data = (await r.json()) as StoredSession;
+  if (!data?.token || !data?.username || !data?.exp) {
+    throw new Error("Phản hồi đăng nhập không hợp lệ");
+  }
+  localStorage.setItem(SESSION_KEY, JSON.stringify(data));
+  window.dispatchEvent(new Event("jc-auth"));
+  return data;
+}
+
+export function signOut(): void {
+  localStorage.removeItem(SESSION_KEY);
+  window.dispatchEvent(new Event("jc-auth"));
 }
 
 export function useAuth() {
   const [state, setState] = useState<AuthState>({ status: "loading" });
-  // Tài khoản lạ bị từ chối thì signOut ngay — nhưng vẫn giữ màn "không có
-  // quyền" qua sự kiện session=null bắn ra sau đó (đỡ nhảy về login gây hiểu
-  // nhầm là đăng nhập sai mật khẩu).
-  const deniedEmail = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!supabase) return;
-    const classify = (session: Session | null) => {
-      if (deniedEmail.current) {
-        setState({ status: "denied", email: deniedEmail.current });
-        return;
-      }
-      if (!session) {
-        setState({ status: "signedout" });
-        return;
-      }
-      const email = (session.user.email || "").toLowerCase();
-      if (email && email === ALLOWED_EMAIL) {
-        setState({ status: "ok", email });
-      } else {
-        deniedEmail.current = email || "unknown account";
-        setState({ status: "denied", email: deniedEmail.current });
-        supabase.auth.signOut(); // session của người lạ không nằm lại trên máy
-      }
+    const classify = () => {
+      const s = readSession();
+      setState(s ? { status: "ok", username: s.username } : { status: "signedout" });
     };
-    supabase.auth.getSession().then(({ data }) => classify(data.session));
-    const { data: sub } = supabase.auth.onAuthStateChange((_e, session) =>
-      classify(session),
-    );
-    return () => sub.subscription.unsubscribe();
+    classify();
+    const onAuth = () => classify();
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === SESSION_KEY) classify();
+    };
+    window.addEventListener("jc-auth", onAuth);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener("jc-auth", onAuth);
+      window.removeEventListener("storage", onStorage);
+    };
   }, []);
 
-  const signIn = async () => {
-    if (!supabase) return;
-    await supabase.auth.signInWithOAuth({
-      provider: "google",
-      options: { redirectTo: window.location.origin },
-    });
-  };
-
-  const retrySignIn = () => {
-    deniedEmail.current = null;
-    if (supabase) supabase.auth.signOut();
-    setState({ status: "signedout" });
-  };
-
-  const signOut = () => {
-    deniedEmail.current = null;
-    if (supabase) supabase.auth.signOut();
-  };
-
-  return { state, signIn, retrySignIn, signOut };
+  return { state, signOut };
 }

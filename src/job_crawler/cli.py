@@ -15,7 +15,7 @@ def main() -> None:
     signal.signal(signal.SIGTERM, stop)
     parser = argparse.ArgumentParser(description="Continuous Vietnam IT jobs and company discovery")
     parser.add_argument("target", nargs="?", default="all",
-                        choices=["all", *pipeline.SOURCES, "companies", "enrich", "recheck", "replay", "migrate", "verify", "health", "telegram-test", "raw-gc"])
+                        choices=["all", *pipeline.SOURCES, "companies", "enrich", "recheck", "reindex", "replay", "migrate", "verify", "health", "telegram-test", "raw-gc"])
     args = parser.parse_args()
     if args.target == "verify":
         from .verification import verify
@@ -36,7 +36,7 @@ def main() -> None:
     def _lock_name(target: str) -> str:
         if target in pipeline.SOURCES:
             return f"source-{target}.lock"
-        if target in ("companies", "enrich"):
+        if target in ("companies", "enrich", "reindex"):
             return "companies.lock"
         if target == "recheck":
             return "recheck.lock"
@@ -58,6 +58,13 @@ def main() -> None:
             result = TelegramNotifier(config.TELEGRAM_BOT_TOKEN, config.TELEGRAM_CHAT_ID).send_test()
         elif args.target in ("companies", "enrich"):
             result = pipeline.run_companies(harvest=args.target == "companies")
+        elif args.target == "reindex":
+            from . import company_index
+            conn = store.connect(config.DB_PATH)
+            try:
+                result = company_index.rebuild(conn)
+            finally:
+                conn.close()
         elif args.target == "recheck":
             from .details import verify_source
             conn = store.connect(config.DB_PATH)

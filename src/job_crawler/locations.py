@@ -44,7 +44,7 @@ _PATTERNS = {name: re.compile(r"(?<!\w)(?:" + "|".join(re.escape(a) for a in ali
 UNKNOWN = "__unknown__"
 
 
-@lru_cache(maxsize=8192)
+@lru_cache(maxsize=32768)
 def provinces(text: str | None, address: bool = False) -> frozenset[str]:
     result = set()
     for line in (text or "").splitlines():

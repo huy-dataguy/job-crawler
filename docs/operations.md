@@ -24,7 +24,7 @@ Mỗi sàn là **một pipeline riêng** (`crawl_itviec`, `crawl_topcv`, `crawl_
 | deep_topdev | `0 20 5 * * *` | deep_topdev | đọc tới trang rỗng (full coverage) |
 | companies_am | `0 25 6 * * *` | companies | Harvest + enrich danh bạ (sáng) |
 | companies_pm | `0 25 18 * * *` | companies | Harvest + enrich danh bạ (tối) |
-| sync_hour | `0 20 * * * *` | sync_supabase | Đẩy SQLite → Supabase mỗi giờ |
+| sync_hour | `0 20 * * * *` | sync_neon | Đẩy SQLite → Neon Postgres mỗi giờ |
 | verify_open | `0 35 * * * *` | verify_open | Recheck open-state mỗi giờ (xem dưới) |
 | health_hour | `0 45 * * * *` | health | Watchdog: lỗi/treo/không chạy → Telegram |
 
@@ -66,9 +66,11 @@ bash ở native mode.
 | JC_MIN_FILL_RATE | 0.85 | Ngưỡng drift: dưới mức này → dừng + báo lỗi |
 | JC_TOPDEV_PAGE_SIZE | 100 | Job/trang API TopDev (max 100) |
 | JC_TOPDEV_ORDERING | newest | Sort listing TopDev |
-| SUPABASE_DB_URL | — | Pooler Postgres cho sync + API production |
-| VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY | — | Auth client (public key) |
-| VITE_ALLOWED_EMAIL / ALLOWED_EMAIL | — | Email Google duy nhất được vào web |
+| DATABASE_URL | — | Neon pooled (PgBouncer) cho API production |
+| DATABASE_URL_UNPOOLED | — | Neon direct cho sync/DDL (`neon env pull` tự điền) |
+| AUTH_USERNAME | admin | Tên đăng nhập dashboard |
+| AUTH_PASSWORD_HASH | — | PBKDF2 hash; sinh bằng `scripts/hash_password.py` |
+| SESSION_SECRET | — | Khoá HS256 ký JWT nội bộ (32+ byte random) |
 | JC_TELEGRAM_ENABLED | 0 | Bật thông báo Telegram (cần token trong .env) |
 
 ## Cơ chế nội bộ đáng chú ý
@@ -87,7 +89,7 @@ bash ở native mode.
   hoặc nguồn im lặng quá `JC_PIPELINE_STALE_MINUTES`.
 - **Per-source lock**: `source-<name>.lock` cho từng sàn, `companies.lock` cho
   danh bạ, `writer.lock` cho `all`/`recheck` — 3 pipeline chạy song song được.
-- **Marks production ≠ local**: sao/apply trên web ghi vào Supabase và ở lại
+- **Marks production ≠ local**: sao/apply trên web ghi vào Neon và ở lại
   đó; local giữ marks riêng (chỉ `--full` mới đẩy marks).
 
 ## Dung lượng (đo 26/10/2026)
@@ -96,7 +98,7 @@ bash ở native mode.
 | --- | --- | --- | --- |
 | SQLite local | ~70 MB | ~2–3 MB | vài GB/năm |
 | Raw (gzip, TTL 48h) | ~2 GB | ~1 GB | ~2 GB |
-| Supabase | ~84 MB | ~phẳng | 500 MB free tier |
+| Neon Postgres | ~313 MB | ~phẳng | 1 GB branch logical size |
 | Backup migrate | ~207 MB | theo lần migrate | xoá tay được |
 
 ## Sự cố thường gặp
@@ -107,5 +109,6 @@ bash ở native mode.
 | Telegram báo lỗi nhưng lịch sử Windmill toàn xanh | Lỗi đến từ systemd timer chạy ngoài Windmill | Tắt timer như trên; đối chiếu `journalctl --user -u job-crawler-crawl -n 50` |
 | TopDev "no jobs" nhiều nhịp | Site đổi markup | Xem `journalctl`/logs, sửa parser `topdev.py` |
 | Web production đứng data | Máy nhà tắt / sync lỗi | `scripts/local/check.sh`; bật Windmill |
-| Login web bị từ chối | Sai email ALLOWED_EMAIL | Kiểm tra `.env` + Vercel env |
+| Login web bị từ chối | Sai username/password hoặc thiếu `AUTH_PASSWORD_HASH` | Kiểm tra `.env` + Vercel env; xem `docs/security.md` |
+| Sync Neon chậm/lỗi | Dùng pooled URL cho DDL | Chạy `scripts/sync_neon.py` (tự dùng `DATABASE_URL_UNPOOLED`) |
 | Đĩa cạn | Raw TTL bị tắt | `JC_RAW_RETENTION_HOURS=48` + `job-crawler raw-gc` |

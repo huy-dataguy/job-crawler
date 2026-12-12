@@ -1,4 +1,4 @@
-"""API production cho Vercel serverless — Postgres (Supabase) thay SQLite.
+"""API production cho Vercel serverless — Neon Postgres thay SQLite.
 
 Cùng contract với dashboard/main.py local để frontend dùng nguyên: mọi endpoint
 /api/*, tham số và ngữ nghĩa lọc giữ nguyên. Khác biệt kiến trúc:
@@ -6,9 +6,9 @@ Cùng contract với dashboard/main.py local để frontend dùng nguyên: mọi
   sync script precompute thành cột: provinces text[], roles text[],
   effective_status/effective_open → ở đây chỉ lọc bằng index.
 - Tìm từ khóa bỏ dấu trên cột search (đủ cho quy mô ~vài nghìn job).
-- Kết nối pooler Supabase qua env DATABASE_URL (IPv4-friendly cho serverless).
-- Bảo mật: mọi request phải mang Bearer token do Supabase Auth cấp và đúng
-  ALLOWED_EMAIL — xem require_user bên dưới. Đây là lớp enforce thật sự;
+- Kết nối Neon pooler qua env DATABASE_URL (PgBouncer transaction mode).
+- Bảo mật: mọi request phải mang Bearer JWT do API tự cấp sau khi đăng nhập
+  username/password — xem require_user bên dưới. Đây là lớp enforce thật sự;
   AuthGate phía frontend chỉ là UX.
 
 Chạy local: DATABASE_URL=... uvicorn api.index:app --port 8131
@@ -17,91 +17,122 @@ Chạy local: DATABASE_URL=... uvicorn api.index:app --port 8131
 from __future__ import annotations
 
 import csv
+import hashlib
+import hmac
 import io
 import json
 import os
 import threading
 import time
 import unicodedata
-import urllib.error
-import urllib.request
 from datetime import datetime, timedelta
 
+import jwt
 import psycopg2
 import psycopg2.extras
 import psycopg2.pool
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 
-# ---- Xác thực: duy nhất email trong ALLOWED_EMAIL được gọi API --------------
+# ---- Xác thực: username/password → JWT nội bộ ------------------------------
 #
-# Verify bằng cách hỏi trực tiếp Supabase Auth (GET /auth/v1/user) với token —
-# nguồn sự thật phía server, không phải tự giải JWT nên không phụ thuộc thuật
-# toán ký (HS256 cũ hay signing key bất đối xứng mới). Kết quả dương tính được
-# cache theo token (token sống ~1h) để một phiên dashboard chỉ gọi vài lần.
+# Một tài khoản quản trị (AUTH_USERNAME + AUTH_PASSWORD_HASH PBKDF2). Frontend
+# POST /api/auth/login, nhận JWT HS256 12h, gắn Bearer cho mọi request. Mật
+# khẩu chỉ lưu dạng hash trong env; so sánh constant-time.
 
-_TOKEN_CACHE: dict[str, tuple[float, str]] = {}  # token -> (hạn cache, email)
-_TOKEN_TTL = 300.0  # giây
+SESSION_ISSUER = "job-crawler"
+SESSION_TTL_SECONDS = int(os.environ.get("SESSION_TTL_SECONDS", "43200"))  # 12h
 
 
-def _auth_config() -> tuple[str, str, str]:
-    url = (os.environ.get("SUPABASE_URL")
-           or os.environ.get("NEXT_PUBLIC_SUPABASE_URL") or "").rstrip("/")
-    key = os.environ.get("SUPABASE_PUBLISHABLE_KEY") or ""
-    email = (os.environ.get("ALLOWED_EMAIL") or "").strip().lower()
-    if not (url and key and email):
+def _session_secret() -> str:
+    secret = (os.environ.get("SESSION_SECRET") or "").strip()
+    if not secret:
+        raise HTTPException(503, "API chưa cấu hình auth: cần SESSION_SECRET")
+    return secret
+
+
+def _password_hash() -> tuple[str, str]:
+    username = (os.environ.get("AUTH_USERNAME") or "").strip()
+    encoded = (os.environ.get("AUTH_PASSWORD_HASH") or "").strip()
+    if not (username and encoded):
         raise HTTPException(
-            503, "API chưa cấu hình auth: cần SUPABASE_URL, "
-                 "SUPABASE_PUBLISHABLE_KEY, ALLOWED_EMAIL")
-    return url, key, email
+            503, "API chưa cấu hình auth: cần AUTH_USERNAME, AUTH_PASSWORD_HASH")
+    return username, encoded
 
 
-def _verify_token(token: str) -> str:
-    """Trả về email nếu token hợp lệ VÀ đúng allowlist; ngược lại 401.
-
-    Fail-closed: Supabase không trả lời được thì coi như không hợp lệ.
-    """
-    url, key, allowed = _auth_config()
-    now = time.monotonic()
-    if len(_TOKEN_CACHE) > 256:  # dọn cache trước khi phình
-        for t, (exp, _e) in list(_TOKEN_CACHE.items()):
-            if exp <= now:
-                _TOKEN_CACHE.pop(t, None)
-    cached = _TOKEN_CACHE.get(token)
-    if cached and cached[0] > now:
-        return cached[1]
-    req = urllib.request.Request(
-        f"{url}/auth/v1/user",
-        headers={"apikey": key, "Authorization": f"Bearer {token}"})
+def _password_ok(username: str, password: str) -> bool:
+    expected_user, encoded = _password_hash()
+    if not hmac.compare_digest(username.strip(), expected_user):
+        return False
     try:
-        with urllib.request.urlopen(req, timeout=8) as r:
-            user = json.loads(r.read().decode("utf-8"))
-        email = str(user.get("email") or "").strip().lower()
-    except (urllib.error.URLError, OSError, ValueError):
+        algo, iters, salt_hex, hash_hex = encoded.split("$", 3)
+        if algo != "pbkdf2_sha256":
+            return False
+        got = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), bytes.fromhex(salt_hex),
+            int(iters))
+        return hmac.compare_digest(got, bytes.fromhex(hash_hex))
+    except (ValueError, TypeError):
+        return False
+
+
+def _verify_session(token: str) -> str:
+    """Trả về username nếu JWT nội bộ hợp lệ; ngược lại 401."""
+    try:
+        payload = jwt.decode(
+            token, _session_secret(), algorithms=["HS256"], issuer=SESSION_ISSUER,
+            options={"require": ["exp", "iat", "sub"]})
+    except jwt.PyJWTError:
         raise HTTPException(401, "Phiên đăng nhập không hợp lệ hoặc đã hết hạn",
                             headers={"WWW-Authenticate": "Bearer"})
-    if email != allowed:
-        raise HTTPException(401, "Tài khoản không có quyền truy cập",
+    username = str(payload.get("username") or payload.get("sub") or "").strip()
+    if not username:
+        raise HTTPException(401, "Phiên đăng nhập không hợp lệ",
                             headers={"WWW-Authenticate": "Bearer"})
-    _TOKEN_CACHE[token] = (now + _TOKEN_TTL, email)
-    return email
+    return username
 
 
-def require_user(authorization: str = Header(default="")) -> str:
-    """Dependency gắn cho mọi route — trả về email đã verify, hoặc 401."""
+def require_user(request: Request, authorization: str = Header(default="")) -> str:
+    """Dependency gắn cho mọi route — trả về username đã verify, hoặc 401."""
+    # Route đăng nhập phải gọi được khi chưa có JWT.
+    if request.url.path == "/api/auth/login":
+        return "public"
     if os.environ.get("AUTH_DISABLED") == "1" and os.environ.get("VERCEL") != "1":
         return "local"  # chỉ để dev máy cá nhân khỏi đặt token
     scheme, _, token = authorization.partition(" ")
     if scheme.lower() != "bearer" or not token.strip():
         raise HTTPException(401, "Thiếu Bearer token — hãy đăng nhập",
                             headers={"WWW-Authenticate": "Bearer"})
-    return _verify_token(token.strip())
+    return _verify_session(token.strip())
 
 
-app = FastAPI(title="Job Hunt API", version="1.0.0",
+class LoginIn(BaseModel):
+    username: str
+    password: str
+
+
+app = FastAPI(title="Job Hunt API", version="1.2.0",
               dependencies=[Depends(require_user)])
+
+
+@app.post("/api/auth/login")
+def auth_login(body: LoginIn):
+    """Đổi username/password lấy JWT nội bộ 12h."""
+    secret = _session_secret()
+    if not _password_ok(body.username, body.password):
+        time.sleep(0.25)  # giảm tốc brute-force cơ bản
+        raise HTTPException(401, "Sai tài khoản hoặc mật khẩu")
+    username = (os.environ.get("AUTH_USERNAME") or "").strip()
+    now = int(time.time())
+    exp = now + SESSION_TTL_SECONDS
+    token = jwt.encode(
+        {"sub": username, "username": username, "iat": now, "exp": exp,
+         "iss": SESSION_ISSUER},
+        secret, algorithm="HS256")
+    return {"token": token, "username": username, "exp": exp}
+
 
 ROLE_SLUGS = ["de", "backend", "fullstack", "ds"]
 EXP_BUCKETS = [("0", "Fresher / Không YC", 0), ("1", "≤ 1 năm", 1),
@@ -163,7 +194,6 @@ def _pool_for(url: str) -> psycopg2.pool.ThreadedConnectionPool:
             if pool is None:
                 pool = psycopg2.pool.ThreadedConnectionPool(
                     1, 8, url, connect_timeout=10,
-                    options="-c statement_timeout=20000",
                     connection_factory=_DictConn)
                 _POOLS[url] = pool
     return pool
@@ -216,12 +246,17 @@ def _valid_conn(raw) -> bool:
 
 
 def db():
-    url = os.environ.get("DATABASE_URL") or os.environ.get("SUPABASE_DB_URL")
+    url = os.environ.get("DATABASE_URL")
     if not url:
         raise HTTPException(503, "Thiếu DATABASE_URL")
     pool = _pool_for(url)
     raw = pool.getconn()
     raw.autocommit = True
+    if id(raw) not in _LAST_USED:
+        # Neon pooler không nhận `options` startup param → SET sau khi connect.
+        # Chỉ làm một lần cho mỗi physical connection.
+        with raw.cursor() as cur:
+            cur.execute("SET statement_timeout=20000")
     if not _valid_conn(raw):
         _LAST_USED.pop(id(raw), None)
         try:
@@ -249,8 +284,9 @@ def rowjson(r):
 
 def _filtered(q="", source="", category="", exp="", tag="", skill="", level="",
               salary_min=0.0, it_only=1, since_hours=336, company_size="",
-              relevance_min=0, company="", company_url="", status="open", city="",
-              work_mode="", role="", first_seen_hours=0, first_seen_today=0):
+              relevance_min=0, company="", company_url="", company_key="",
+              status="open", city="", work_mode="", role="", first_seen_hours=0,
+              first_seen_today=0):
     """Build WHERE chung cho jobs/meta/stats/trend — mirror dashboard local."""
     where, params = ["1=1"], []
     if status not in ("open", "closed", "unknown", "all"):
@@ -278,9 +314,11 @@ def _filtered(q="", source="", category="", exp="", tag="", skill="", level="",
         where.append("COALESCE(jobs.relevance,0) >= %s"); params.append(relevance_min)
     if source:
         where.append("jobs.source=%s"); params.append(source)
-    if company:
+    if company_key:
+        where.append("jobs.company_key=%s"); params.append(company_key)
+    elif company:
         if company_url:
-            # Cùng một công ty có thể khớp qua tên hoặc URL hồ sơ nguồn.
+            # Legacy fallback for old bookmarked links; new UI uses company_key.
             where.append("(jobs.company=%s OR jobs.company_url=%s)")
             params.extend([company, company_url])
         else:
@@ -327,9 +365,8 @@ def _filtered(q="", source="", category="", exp="", tag="", skill="", level="",
         if status == "open":
             where.append("jobs.date_source='structured'")
     if company_size:
-        where.append("EXISTS (SELECT 1 FROM company_directory d WHERE d.source=jobs.source"
-                     " AND (d.detail_url=jobs.company_url OR d.name=jobs.company)"
-                     " AND d.bucket=%s)")
+        where.append("EXISTS (SELECT 1 FROM company_groups g"
+                     " WHERE g.company_key=jobs.company_key AND g.bucket=%s)")
         params.append(company_size)
     return " AND ".join(where), params
 
@@ -341,68 +378,45 @@ JOB_SELECT = """SELECT jobs.source, jobs.source_id, jobs.title, jobs.company, jo
        jobs.first_seen_at, jobs.last_seen_at, jobs.is_new, jobs.status,
        jobs.status_reason, jobs.valid_through, jobs.date_source,
        jobs.detail_checked_at, jobs.work_mode, jobs.employment_type, jobs.company_url,
-       jobs.effective_status,
+       jobs.effective_status, jobs.company_key,
+       g.size_raw AS company_size_raw, g.bucket AS company_bucket,
+       g.num_employees AS company_num_employees,
        COALESCE(m.viewed,0) AS viewed, COALESCE(m.hidden,0) AS hidden,
        COALESCE(m.applied,0) AS applied, COALESCE(m.starred,0) AS starred
-FROM jobs LEFT JOIN job_marks m ON m.source=jobs.source AND m.source_id=jobs.source_id"""
-
-
-def _attach_company(cur, rows):
-    """Gắn hồ sơ quy mô cho trang hiện tại — 1 truy vấn/source thay vì 2."""
-    if not rows:
-        return rows
-    urls, names = {}, {}
-    for r in rows:
-        if r.get("company_url"):
-            urls.setdefault(r["source"], set()).add(r["company_url"])
-        if r.get("company"):
-            names.setdefault(r["source"], set()).add(r["company"])
-    by_url, by_name = {}, {}
-    for src in set(urls) | set(names):
-        cur.execute(
-            "SELECT source, name, detail_url, size_raw, bucket, num_employees"
-            " FROM company_directory WHERE source=%s"
-            " AND (detail_url = ANY(%s) OR name = ANY(%s))"
-            " ORDER BY enriched_at DESC NULLS LAST",
-            (src, list(urls.get(src, [])), list(names.get(src, []))))
-        for d in cur.fetchall():
-            if d["detail_url"]:
-                by_url.setdefault((d["source"], d["detail_url"]), d)
-            if d["name"]:
-                by_name.setdefault((d["source"], d["name"]), d)
-    for r in rows:
-        d = (by_url.get((r["source"], r.get("company_url")))
-             or by_name.get((r["source"], r.get("company"))))
-        r["company_size_raw"] = d["size_raw"] if d else None
-        r["company_bucket"] = d["bucket"] if d else None
-        r["company_num_employees"] = d["num_employees"] if d else None
-    return rows
+FROM jobs LEFT JOIN job_marks m ON m.source=jobs.source AND m.source_id=jobs.source_id
+     LEFT JOIN company_groups g ON g.company_key=jobs.company_key"""
 
 
 @app.get("/api/jobs")
 def api_jobs(limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0),
              source="", q="", category="", exp="", tag="", skill="", level="",
              salary_min: float = 0.0, it_only: int = 1, show_hidden: int = 0,
-             company_size="", since_hours: int = 336, sort="auto",
+             company_size="", since_hours: int = 336, sort="posted",
              relevance_min: int = 0, mark="all",
-             company="", company_url="", status="open", city="", work_mode="", role="",
-             first_seen_hours: int = 0, first_seen_today: int = 0):
+             company="", company_url="", company_key="", status="open", city="",
+             work_mode="", role="", first_seen_hours: int = 0, first_seen_today: int = 0):
     where, params = _filtered(q=q, source=source, category=category, exp=exp,
                               tag=tag, skill=skill, level=level, salary_min=salary_min,
                               it_only=it_only, since_hours=since_hours,
                               company_size=company_size, relevance_min=relevance_min,
                               company=company, company_url=company_url,
-                              status=status, city=city,
+                              company_key=company_key, status=status, city=city,
                               work_mode=work_mode, role=role,
                               first_seen_hours=first_seen_hours, first_seen_today=first_seen_today)
     if mark in MARK_CONDS:
         where += f" AND {MARK_CONDS[mark]}"
     elif not show_hidden:
         where += " AND COALESCE(m.hidden,0)=0"
-    order = {"posted": "jobs.posted_at DESC NULLS LAST",
-             "new": "jobs.last_seen_at DESC",
-             "salary": "jobs.salary_max DESC NULLS LAST"}.get(
-        sort, "COALESCE(jobs.relevance,0) DESC, jobs.posted_at DESC NULLS LAST")
+    order = {"new": "jobs.last_seen_at DESC",
+             "discovered": "jobs.first_seen_at DESC",
+             "salary": "jobs.salary_max DESC NULLS LAST",
+             "size": ("CASE g.bucket WHEN '<50' THEN 1 WHEN '50-100' THEN 2"
+                      " WHEN '101-150' THEN 3 WHEN '151-300' THEN 4"
+                      " WHEN '301-1000' THEN 5 WHEN '1000+' THEN 6 ELSE 7 END,"
+                      " g.name, jobs.posted_at DESC NULLS LAST"),
+             "company": "g.name, jobs.posted_at DESC NULLS LAST",
+             "relevance": "COALESCE(jobs.relevance,0) DESC, jobs.posted_at DESC NULLS LAST"
+             }.get(sort, "jobs.posted_at DESC NULLS LAST")
     conn = db()
     try:
         with conn.cursor() as cur:
@@ -413,7 +427,6 @@ def api_jobs(limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)
             cur.execute(f"{JOB_SELECT} WHERE {where} ORDER BY {order} LIMIT %s OFFSET %s",
                         params + [limit, offset])
             rows = [rowjson(r) for r in cur.fetchall()]
-            _attach_company(cur, rows)
         return JSONResponse({"total": total, "jobs": rows})
     finally:
         conn.close()
@@ -422,21 +435,30 @@ def api_jobs(limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)
 @app.get("/api/meta")
 def api_meta(source="", q="", category="", exp="", tag="", skill="", level="",
              salary_min: float = 0.0, it_only: int = 1, since_hours: int = 336,
-             relevance_min: int = 0, company="", company_url="", status="open",
-             city="", work_mode="", company_size="", role="",
+             relevance_min: int = 0, company="", company_url="", company_key="",
+             status="open", city="", work_mode="", company_size="", role="",
              first_seen_hours: int = 0, first_seen_today: int = 0):
     where, params = _filtered(q=q, source=source, category=category, exp=exp, tag=tag,
                               skill=skill, level=level, salary_min=salary_min,
                               it_only=it_only, since_hours=since_hours,
                               company_size=company_size, relevance_min=relevance_min,
-                              company=company, company_url=company_url, status=status,
+                              company=company, company_url=company_url,
+                              company_key=company_key, status=status,
                               city=city, work_mode=work_mode, role=role,
                               first_seen_hours=first_seen_hours, first_seen_today=first_seen_today)
     where_no_role, params_no_role = _filtered(
         q=q, source=source, category=category, exp=exp, tag=tag, skill=skill,
         level=level, salary_min=salary_min, it_only=it_only, since_hours=since_hours,
         company_size=company_size, relevance_min=relevance_min, company=company,
-        company_url=company_url, status=status, city=city, work_mode=work_mode, role="",
+        company_url=company_url, company_key=company_key, status=status, city=city,
+        work_mode=work_mode, role="",
+        first_seen_hours=first_seen_hours, first_seen_today=first_seen_today)
+    where_size, params_size = _filtered(
+        q=q, source=source, category=category, exp=exp, tag=tag, skill=skill,
+        level=level, salary_min=salary_min, it_only=it_only, since_hours=since_hours,
+        company_size="", relevance_min=relevance_min, company=company,
+        company_url=company_url, company_key=company_key, status=status, city=city,
+        work_mode=work_mode, role=role,
         first_seen_hours=first_seen_hours, first_seen_today=first_seen_today)
     conn = db()
     try:
@@ -485,19 +507,13 @@ def api_meta(source="", q="", category="", exp="", tag="", skill="", level="",
             rc = cur.fetchone()
             out["role_counts"] = {slug: rc[f"r{i}"]
                                   for i, slug in enumerate(ROLE_SLUGS)}
-            size_cols = ", ".join(
-                f"count(*) FILTER (WHERE bucket=%s) AS b{i}"
-                for i in range(len(COMPANY_BUCKETS)))
-            cur.execute(f"""SELECT {size_cols}
-                FROM (SELECT (SELECT d.bucket FROM company_directory d
-                              WHERE d.source=jobs.source
-                                AND (d.detail_url=jobs.company_url OR d.name=jobs.company)
-                              LIMIT 1) bucket
-                      FROM jobs WHERE {where_no_role}) x""",
-                        list(COMPANY_BUCKETS) + params_no_role)
-            size_row = cur.fetchone()
-            out["company_sizes"] = [{"bucket": b, "n": size_row[f"b{i}"]}
-                                    for i, b in enumerate(COMPANY_BUCKETS)]
+            cur.execute(f"""SELECT g.bucket, count(*) n
+                FROM jobs JOIN company_groups g ON g.company_key=jobs.company_key
+                WHERE {where_size} AND COALESCE(g.bucket,'')<>'' GROUP BY 1""",
+                        params_size)
+            size_counts = {r["bucket"]: r["n"] for r in cur.fetchall()}
+            out["company_sizes"] = [{"bucket": b, "n": size_counts.get(b, 0)}
+                                    for b in COMPANY_BUCKETS]
             out["it_count"] = 0
             out["non_it_count"] = 0
             cur.execute("SELECT count(*) FILTER (WHERE is_it=1) a,"
@@ -512,14 +528,15 @@ def api_meta(source="", q="", category="", exp="", tag="", skill="", level="",
 @app.get("/api/stats")
 def api_stats(source="", q="", category="", exp="", tag="", skill="", level="",
               salary_min: float = 0.0, it_only: int = 1, since_hours: int = 336,
-              relevance_min: int = 0, company="", company_url="", status="open",
-              city="", work_mode="", company_size="", role="",
+              relevance_min: int = 0, company="", company_url="", company_key="",
+              status="open", city="", work_mode="", company_size="", role="",
               first_seen_hours: int = 0, first_seen_today: int = 0):
     where, params = _filtered(q=q, source=source, category=category, exp=exp, tag=tag,
                               skill=skill, level=level, salary_min=salary_min,
                               it_only=it_only, since_hours=since_hours,
                               company_size=company_size, relevance_min=relevance_min,
-                              company=company, company_url=company_url, status=status,
+                              company=company, company_url=company_url,
+                              company_key=company_key, status=status,
                               city=city, work_mode=work_mode, role=role,
                               first_seen_hours=first_seen_hours, first_seen_today=first_seen_today)
     conn = db()
@@ -528,7 +545,7 @@ def api_stats(source="", q="", category="", exp="", tag="", skill="", level="",
             cur.execute(f"SELECT count(*) total,"
                         " count(*) FILTER (WHERE effective_status='open') active,"
                         " count(*) FILTER (WHERE posted_at >= now() - interval '24 hours') last24,"
-                        " count(DISTINCT company) FILTER (WHERE company != '') companies"
+                        " count(DISTINCT company_key) FILTER (WHERE company_key IS NOT NULL) companies"
                         f" FROM jobs WHERE {where}", params)
             row = cur.fetchone()
             out = {**dict(row), "generated_at": datetime.now().astimezone().isoformat(timespec="seconds")}
@@ -559,16 +576,16 @@ def api_trend(days: int = Query(14, ge=1, le=60), q: str = "", source: str = "",
               category: str = "", exp: str = "", tag: str = "", skill: str = "",
               level: str = "", salary_min: float = 0, it_only: int = 1,
               relevance_min: int = 0, company: str = "", company_url: str = "",
-              status: str = "open", city: str = "", work_mode: str = "",
-              company_size: str = "", role: str = "",
+              company_key: str = "", status: str = "open", city: str = "",
+              work_mode: str = "", company_size: str = "", role: str = "",
               first_seen_hours: int = 0, first_seen_today: int = 0):
     """Trend việc mới/ngày — tôn trọng filter hiện tại (trừ since_hours)."""
     where, params = _filtered(q=q, source=source, category=category, exp=exp, tag=tag,
                               skill=skill, level=level, salary_min=salary_min,
                               it_only=it_only, since_hours=0, company_size=company_size,
                               relevance_min=relevance_min, company=company,
-                              company_url=company_url, status=status,
-                              city=city, work_mode=work_mode, role=role,
+                              company_url=company_url, company_key=company_key,
+                              status=status, city=city, work_mode=work_mode, role=role,
                               first_seen_hours=first_seen_hours, first_seen_today=first_seen_today)
     conn = db()
     try:
@@ -645,7 +662,7 @@ def api_locations():
         with conn.cursor() as cur:
             cur.execute("SELECT DISTINCT p FROM jobs, unnest(provinces) p")
             provs = {r["p"] for r in cur.fetchall()}
-            cur.execute("SELECT DISTINCT p FROM company_directory, unnest(provinces) p")
+            cur.execute("SELECT DISTINCT p FROM company_groups, unnest(provinces) p")
             provs |= {r["p"] for r in cur.fetchall()}
         ordered = sorted(provs, key=lambda n: (PROVINCE_PRIORITY.get(n, 3), n))
         return {"provinces": [{"value": n, "label": "TP. Hồ Chí Minh" if n == "Hồ Chí Minh" else n}
@@ -695,54 +712,51 @@ def api_health():
 _CO_EMPTY = "('','unknown','n/a','na','null','none','-','—')"
 
 
+def _company_jobs_cte(city=""):
+    """Live open-job counts keyed by company_key, never by display name."""
+    cond = "effective_status='open' AND is_it=1 AND company_key IS NOT NULL"
+    params = []
+    if city == "__unknown__":
+        # Công ty unknown phải không có job ở tỉnh đã nhận diện.
+        cond += " AND cardinality(provinces)>0"
+    elif city:
+        cond += " AND %s = ANY(provinces)"
+        params.append(city)
+    return (f"WITH j AS (SELECT company_key, count(*) n FROM jobs"
+            f" WHERE {cond} GROUP BY 1)"), params
+
+
 def _company_where(q="", source="", bucket="", hiring=0, it_only=0, city="",
-                   missing_fields="", missing_mode="all"):
+                   missing_fields="", missing_mode="all", city_is_unknown=False):
     where, params = ["1=1"], []
     if source:
-        where.append("d.source=%s"); params.append(source)
+        where.append("%s = ANY(g.sources)"); params.append(source)
     if bucket:
-        where.append("d.bucket=%s"); params.append(bucket)
+        where.append("g.bucket=%s"); params.append(bucket)
     if q:
         folded = _fold_text(q)
-        where.append(f"({_fold_sql('d.name')} LIKE %s OR {_fold_sql('d.slug')} LIKE %s"
-                     f" OR {_fold_sql('d.industry')} LIKE %s)")
+        where.append("(g.name_folded LIKE %s OR g.slug LIKE %s OR g.industry LIKE %s)")
         params.extend([f"%{folded}%"] * 3)
     if it_only:
-        where.append("d.it_status IN ('technology','it_department')")
+        where.append("g.it_status IN ('technology','it_department')")
     if city:
-        if city == "__unknown__":
-            where.append("COALESCE(jc.n, jn.n, 0) = 0")
+        if city_is_unknown:
+            where.append("(cardinality(g.provinces)=0 AND COALESCE(j.n,0)=0)")
         else:
-            where.append("(%s = ANY(d.provinces) OR COALESCE(jc.n, jn.n, 0) > 0)")
+            where.append("(%s = ANY(g.provinces) OR COALESCE(j.n,0) > 0)")
             params.append(city)
     if hiring:
-        where.append("COALESCE(jc.n, jn.n, 0) > 0")
+        where.append("COALESCE(j.n, 0) > 0")
     selected = [f for f in (missing_fields or "").split(",") if f]
     if selected:
         cols = {"size": "size_raw", "industry": "industry", "website": "website",
                 "address": "address", "description": "description"}
-        conds = [f"(COALESCE(LOWER(TRIM(d.{cols[f]})), '') IN {_CO_EMPTY})"
+        conds = [f"(COALESCE(LOWER(TRIM(g.{cols[f]})), '') IN {_CO_EMPTY})"
                  for f in selected if f in cols]
         joiner = " AND " if missing_mode == "all" else " OR "
         if conds:
             where.append("(" + joiner.join(conds) + ")")
     return " AND ".join(where), params
-
-
-_JOBS_CTES = """WITH jc AS (SELECT source, company_url k, count(*) n FROM jobs
-                WHERE effective_status='open' AND is_it=1
-                  AND company_url IS NOT NULL {city} GROUP BY 1,2),
-     jn AS (SELECT jobs.source, jobs.company k, count(DISTINCT jobs.source_id) n,
-                   array_agg(DISTINCT r) FILTER (WHERE r IS NOT NULL) roless
-            FROM jobs LEFT JOIN LATERAL unnest(roles) r ON true
-            WHERE effective_status='open' AND is_it=1
-              AND company IS NOT NULL {city} GROUP BY 1,2),
-     jcat AS (SELECT source, company k, jsonb_object_agg(category, n) cats
-              FROM (SELECT source, company, category, count(*) n FROM jobs
-                    WHERE effective_status='open' AND is_it=1
-                      AND company IS NOT NULL {city}
-                      AND category IS NOT NULL AND category != ''
-                    GROUP BY 1,2,3) x GROUP BY 1,2)"""
 
 
 @app.get("/api/companies")
@@ -751,34 +765,31 @@ def api_companies(q="", source="", bucket="", hiring: int = 0,
                   missing_fields="", missing_mode="all",
                   limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
     where, params = _company_where(q, source, bucket, hiring, it_only, city,
-                                   missing_fields, missing_mode)
-    city_sql = ("AND %s = ANY(provinces)" if city and city != "__unknown__" else "")
-    city_params = [city] if city_sql else []
-    ctes = _JOBS_CTES.replace("{city}", city_sql)
+                                   missing_fields, missing_mode,
+                                   city_is_unknown=city == "__unknown__")
+    ctes, cparams = _company_jobs_cte(city)
     conn = db()
     try:
         with conn.cursor() as cur:
-            cur.execute(ctes + f"""SELECT d.*, COALESCE(jc.n, jn.n, 0) job_count,
-                           jcat.cats, jn.roless, count(*) OVER() AS total_count
-                    FROM company_directory d
-                    LEFT JOIN jc ON jc.source=d.source AND jc.k=d.detail_url
-                    LEFT JOIN jn ON jn.source=d.source AND jn.k=d.name
-                    LEFT JOIN jcat ON jcat.source=d.source AND jcat.k=d.name
+            cur.execute(ctes + f"""SELECT g.*, COALESCE(j.n, 0) job_count,
+                           count(*) OVER() AS total_count
+                    FROM company_groups g
+                    LEFT JOIN j ON j.company_key=g.company_key
                     WHERE {where}
-                    ORDER BY job_count DESC, (d.it_status!='unknown') DESC, d.name
+                    ORDER BY job_count DESC, g.name
                     LIMIT %s OFFSET %s""",
-                        city_params * 3 + params + [limit, offset])
+                        cparams + params + [limit, offset])
             rows = cur.fetchall()
             total = rows[0]["total_count"] if rows else 0
             if not rows and offset:
-                cur.execute(ctes + f" SELECT count(*) FROM company_directory d"
-                            f" LEFT JOIN jc ON jc.source=d.source AND jc.k=d.detail_url"
-                            f" LEFT JOIN jn ON jn.source=d.source AND jn.k=d.name"
-                            f" WHERE {where}", city_params * 3 + params)
+                cur.execute(ctes + f" SELECT count(*) FROM company_groups g"
+                            f" LEFT JOIN j ON j.company_key=g.company_key"
+                            f" WHERE {where}", cparams + params)
                 total = cur.fetchone()["count"]
             companies = [_company_row(r) for r in rows]
+            _attach_hiring_roles(cur, companies, city)
         return JSONResponse({"total": total, "companies": companies,
-                             "count_semantics": "source profiles; may overlap across sources"})
+                             "count_semantics": "canonical company groups; source profiles merged"})
     finally:
         conn.close()
 
@@ -788,15 +799,44 @@ def _company_row(r):
     out.pop("total_count", None)
     out["company"] = out.get("name")
     out["company_slug"] = out.get("slug")
-    out["fetched_at"] = out.get("enriched_at")
-    cats = out.pop("cats", None) or {}
-    counts = {c: n for c, n in cats.items() if c} if isinstance(cats, dict) else {}
-    out["hiring_roles"] = [{"name": k, "n": v} for k, v in
-                           sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:3]]
-    out["hiring_role_tags"] = sorted({x for x in (out.pop("roless", None) or [])
-                                      if x in ROLE_SLUGS})
+    out["fetched_at"] = out.get("built_at")
+    out["sources"] = out.get("sources") or []
+    out["provinces"] = out.get("provinces") or []
+    out["source"] = out["sources"][0] if out["sources"] else ""
     out["is_hiring"] = int((out.get("job_count") or 0) > 0)
+    out.setdefault("hiring_roles", [])
+    out.setdefault("hiring_role_tags", [])
     return out
+
+
+def _attach_hiring_roles(cur, companies, city=""):
+    if not companies:
+        return
+    keys = [c["company_key"] for c in companies]
+    city_sql = ""
+    params = [keys]
+    if city == "__unknown__":
+        city_sql = " AND cardinality(provinces)=0"
+    elif city:
+        city_sql = " AND %s = ANY(provinces)"
+        params.append(city)
+    cur.execute("SELECT company_key, category, roles FROM jobs"
+                " WHERE effective_status='open' AND is_it=1"
+                " AND company_key = ANY(%s)" + city_sql, params)
+    by_key = {}
+    for row in cur.fetchall():
+        by_key.setdefault(row["company_key"], []).append(row)
+    for c in companies:
+        cats = {}
+        tags = set()
+        for row in by_key.get(c["company_key"], []):
+            category = row.get("category")
+            if category:
+                cats[category] = cats.get(category, 0) + 1
+            tags.update(x for x in (row.get("roles") or []) if x in ROLE_SLUGS)
+        c["hiring_roles"] = [{"name": k, "n": v} for k, v in
+                             sorted(cats.items(), key=lambda kv: (-kv[1], kv[0]))[:3]]
+        c["hiring_role_tags"] = sorted(tags)
 
 
 @app.get("/api/company-stats")
@@ -804,16 +844,14 @@ def api_company_stats(q="", source="", bucket="", hiring: int = 0,
                       it_only: int = 0, city="",
                       missing_fields="", missing_mode="all"):
     where, params = _company_where(q, source, bucket, hiring, it_only, city,
-                                   missing_fields, missing_mode)
-    city_sql = ("AND %s = ANY(provinces)" if city and city != "__unknown__" else "")
-    city_params = [city] if city_sql else []
-    ctes = _JOBS_CTES.replace("{city}", city_sql)
+                                   missing_fields, missing_mode,
+                                   city_is_unknown=city == "__unknown__")
+    ctes, cparams = _company_jobs_cte(city)
     conn = db()
     try:
         with conn.cursor() as cur:
-            base = (f" FROM company_directory d"
-                    f" LEFT JOIN jc ON jc.source=d.source AND jc.k=d.detail_url"
-                    f" LEFT JOIN jn ON jn.source=d.source AND jn.k=d.name"
+            base = (" FROM company_groups g"
+                    " LEFT JOIN j ON j.company_key=g.company_key"
                     f" WHERE {where}")
             missing = {f: col for f, col in (("size", "size_raw"),
                                               ("industry", "industry"),
@@ -821,26 +859,33 @@ def api_company_stats(q="", source="", bucket="", hiring: int = 0,
                                               ("address", "address"),
                                               ("description", "description"))}
             missing_cols = ", ".join(
-                f"count(*) FILTER (WHERE COALESCE(LOWER(TRIM(d.{col})), '')"
+                f"count(*) FILTER (WHERE COALESCE(LOWER(TRIM(g.{col})), '')"
                 f" IN {_CO_EMPTY}) AS missing_{f}"
                 for f, col in missing.items())
             cur.execute(ctes + f"SELECT count(*) total,"
-                        " count(*) FILTER (WHERE bucket IS NOT NULL) enriched,"
+                        " count(*) FILTER (WHERE COALESCE(bucket,'')<>'') enriched,"
                         " count(*) FILTER (WHERE COALESCE(website,'') NOT IN " + _CO_EMPTY + ") websites,"
                         " count(*) FILTER (WHERE COALESCE(address,'') NOT IN " + _CO_EMPTY + ") addresses,"
                         " count(*) FILTER (WHERE it_status!='unknown') it_profiles,"
-                        " count(*) FILTER (WHERE COALESCE(jc.n, jn.n, 0) > 0) hiring,"
+                        " count(*) FILTER (WHERE COALESCE(j.n, 0) > 0) hiring,"
                         + missing_cols + base,
-                        city_params * 3 + params)
+                        cparams + params)
             result = dict(cur.fetchone())
             result["missing_counts"] = {f: result.pop(f"missing_{f}") for f in missing}
-            cur.execute(ctes + f"SELECT bucket, count(*) n" + base
-                        + " AND bucket IS NOT NULL GROUP BY 1",
-                        city_params * 3 + params)
+            where_b, params_b = _company_where(
+                q, source, "", hiring, it_only, city, missing_fields, missing_mode,
+                city_is_unknown=city == "__unknown__")
+            cur.execute(ctes + " SELECT g.bucket, count(*) n FROM company_groups g"
+                        " LEFT JOIN j ON j.company_key=g.company_key"
+                        f" WHERE {where_b} AND COALESCE(g.bucket,'')<>'' GROUP BY 1",
+                        cparams + params_b)
             result["buckets"] = [dict(r) for r in cur.fetchall()]
-            cur.execute(ctes + f"SELECT d.source, count(*) n,"
-                        " count(*) FILTER (WHERE enriched_at IS NOT NULL) checked" + base
-                        + " GROUP BY 1", city_params * 3 + params)
+            cur.execute(ctes + " SELECT d.source, count(*) n,"
+                        " count(*) FILTER (WHERE d.enriched_at IS NOT NULL) checked"
+                        " FROM company_directory d"
+                        " JOIN company_groups g ON g.company_key=d.company_key"
+                        " LEFT JOIN j ON j.company_key=g.company_key"
+                        f" WHERE {where} GROUP BY 1", cparams + params)
             result["by_source"] = [dict(r) for r in cur.fetchall()]
         return JSONResponse(result)
     finally:
@@ -852,19 +897,24 @@ def export_companies(q="", source="", bucket="", hiring: int = 0,
                      it_only: int = 0, city="",
                      missing_fields="", missing_mode="all"):
     where, params = _company_where(q, source, bucket, hiring, it_only, city,
-                                   missing_fields, missing_mode)
+                                   missing_fields, missing_mode,
+                                   city_is_unknown=city == "__unknown__")
+    ctes, cparams = _company_jobs_cte(city)
     conn = db()
-    fields = ["source", "slug", "name", "name_exact", "detail_url", "website",
-              "address", "industry", "size_raw", "description", "company_type",
-              "country", "working_days", "overtime", "tech_stack", "benefits",
-              "public_links", "it_status", "it_evidence", "enriched_at",
-              "enrichment_error"]
+    fields = ["company_key", "name", "sources", "detail_url", "website",
+              "address", "industry", "size_raw", "size_min", "size_max",
+              "num_employees", "bucket", "description", "company_type", "country",
+              "working_days", "overtime", "tech_stack", "public_links",
+              "it_status", "it_evidence", "profile_count", "completeness", "built_at"]
 
     def generate():
         try:
             with conn.cursor() as cur:
-                cur.execute(f"SELECT {','.join('d.'+f for f in fields)}"
-                            f" FROM company_directory d WHERE {where} LIMIT 50000", params)
+                cur.execute(ctes + f" SELECT {','.join('g.'+f for f in fields)}"
+                            f" FROM company_groups g"
+                            f" LEFT JOIN j ON j.company_key=g.company_key"
+                            f" WHERE {where} ORDER BY g.name LIMIT 50000",
+                            cparams + params)
                 buf = io.StringIO()
                 w = csv.writer(buf)
                 w.writerow(fields)

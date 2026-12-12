@@ -109,3 +109,5 @@ PIPELINE_STALE_MINUTES = int(os.environ.get("JC_PIPELINE_STALE_MINUTES", "1080")
 COMPANIES_STALE_MINUTES = int(os.environ.get("JC_COMPANIES_STALE_MINUTES", "1080"))
 # Lượt đang chạy (chưa finished) quá lâu → coi như treo/sập.
 RUNNING_STALE_MINUTES = int(os.environ.get("JC_RUNNING_STALE_MINUTES", "60"))
+# Sync SQLite → Neon chạy mỗi giờ; quá ngưỡng này coi như cloud đứng data.
+SYNC_STALE_MINUTES = int(os.environ.get("JC_SYNC_STALE_MINUTES", "35"))

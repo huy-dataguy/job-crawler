@@ -25,7 +25,7 @@ DB_PATH = Path(
         "JC_DB_PATH", Path(__file__).resolve().parents[1] / "data" / "job_crawler.db"
     )
 )
-from job_crawler import store, details, config, locations, roles
+from job_crawler import store, details, config, locations, roles, company_index
 
 app = FastAPI(title="Job Crawler Dashboard", version="2.0.0")
 # JSON jobs/meta khá lớn (hàng trăm KB) — gzip giảm ~5-10x thời gian truyền.
@@ -53,10 +53,12 @@ def db() -> sqlite3.Connection:
 def api_locations():
     conn = db()
     try:
+        company_index.ensure_ready(conn)
         observed = set()
         for row in conn.execute("SELECT DISTINCT city FROM jobs WHERE city IS NOT NULL"):
             observed.update(locations.provinces(row[0]))
-        for row in conn.execute("SELECT DISTINCT address FROM company_directory WHERE address IS NOT NULL"):
+        for row in conn.execute("SELECT DISTINCT address FROM company_groups"
+                                " WHERE address IS NOT NULL"):
             observed.update(locations.provinces(row[0], True))
         return {"provinces": locations.options(observed)}
     finally:
@@ -102,28 +104,27 @@ def api_mark(body: MarkBody):
     return {"ok": True, "viewed": viewed, "hidden": hidden, "applied": applied, "starred": starred}
 
 
-def _jobs_by_company_ctes(city: str = ''):
-    """CTE đếm job còn mở theo (source, company_url) và (source, company) — gom 1
-    lần từ phía jobs rồi JOIN NGƯỢC bằng khóa đều đẳng (SQLite tự dựng index tạm
-    cho CTE). Thay điều kiện row-value IN per-row trước đây vốn quét 65k công ty.
-    Trả về (ctes_sql, from_sql, params_đã_theo_đúng_thứ_tự_placeholder)."""
-    open_c = details.open_condition()
-    cond = ""
-    city_params: list[str] = []
+def _fold_text(text: str) -> str:
+    return company_index.fold(text)
+
+
+def _company_jobs_cte(city: str = ''):
+    """Một CTE đếm job còn mở theo company_key — cùng khóa với Inbox."""
+    cond = details.open_condition("jobs") + " AND jobs.is_it=1"
+    params: list[str] = []
     if city:
-        op = "=0" if city == locations.UNKNOWN else "=1"
-        cond = f" AND province_matches(jobs.city,?,0){op}"
-        city_params = [city]
-    ctes = (f"WITH jc_url AS (SELECT source, company_url k, count(*) n FROM jobs WHERE {open_c} AND company_url IS NOT NULL{cond} GROUP BY 1,2),"
-            f" jc_name AS (SELECT source, company k, count(*) n FROM jobs WHERE {open_c} AND company IS NOT NULL{cond} GROUP BY 1,2) ")
-    frm = ("company_directory d "
-           "LEFT JOIN jc_url ju ON ju.source=d.source AND ju.k=d.detail_url "
-           "LEFT JOIN jc_name jn ON jn.source=d.source AND jn.k=d.name")
-    return ctes, frm, city_params + city_params
+        # UNKNOWN: đếm job ở tỉnh ĐÃ nhận diện; công ty "unknown" phải không có
+        # job nào ở các tỉnh đó (khớp semantics cũ).
+        op = 0 if city == locations.UNKNOWN else 1
+        cond += f" AND province_matches(jobs.city,?,0)={op}"
+        params.append(city)
+    cte = (f"WITH j AS (SELECT jobs.company_key, count(*) n FROM jobs"
+           f" WHERE {cond} GROUP BY 1)")
+    return cte, params
 
 
 def _missing_company_value(column: str) -> str:
-    return (f"LOWER(TRIM(COALESCE(d.{column},''), ' '||char(9)||char(10)||char(13))) "
+    return (f"LOWER(TRIM(COALESCE(g.{column},''), ' '||char(9)||char(10)||char(13))) "
             "IN ('','unknown','n/a','na','null','none','-','—','chưa cập nhật','đang cập nhật','chưa có thông tin')")
 
 
@@ -144,35 +145,44 @@ def _company_filter(q='', source='', bucket='', hiring=0, it_only=0, city='', mi
     if selected:
         joiner = ' AND ' if missing_mode == 'all' else ' OR '
         where.append('(' + joiner.join('(' + _COMPANY_MISSING[field] + ')' for field in selected) + ')')
-    for field,value in (('source',source),('bucket',bucket)):
-        if value:
-            where.append(f'd.{field}=?'); params.append(value)
+    if source:
+        where.append("EXISTS (SELECT 1 FROM json_each(g.sources) src WHERE src.value=?)")
+        params.append(source)
+    if bucket:
+        where.append('g.bucket=?'); params.append(bucket)
     if q:
-        where.append('(d.name LIKE ? OR d.slug LIKE ? OR d.industry LIKE ? OR d.description LIKE ?)')
-        params.extend([f'%{q}%']*4)
+        folded = _fold_text(q)
+        where.append('(g.name_folded LIKE ? OR g.slug LIKE ? OR g.industry LIKE ?)')
+        params.extend([f'%{folded}%'] * 3)
     if it_only:
-        where.append("d.it_status IN ('technology','it_department')")
+        where.append("g.it_status IN ('technology','it_department')")
     if city:
         # CTE (city-filtered) cho biết công ty còn job mở ở tỉnh đã chọn
         if city == locations.UNKNOWN:
-            where.append("(province_matches(d.address,?,1)=1 AND COALESCE(ju.n,jn.n,0)=0)")
+            where.append("(province_matches(g.address,?,1)=1 AND COALESCE(j.n,0)=0)")
         else:
-            where.append("(province_matches(d.address,?,1)=1 OR COALESCE(ju.n,jn.n,0)>0)")
+            where.append("(province_matches(g.address,?,1)=1 OR COALESCE(j.n,0)>0)")
         params.append(city)
     if hiring:
-        where.append("COALESCE(ju.n, jn.n, 0) > 0")
-    return ' AND '.join(where),params
+        where.append("COALESCE(j.n, 0) > 0")
+    return ' AND '.join(where), params
 
 
 def _company_row(row):
-    out=dict(row)
-    out['company']=out['name']; out['company_slug']=out['slug'];out['fetched_at']=out['enriched_at']
-    for key in ('tech_stack','public_links'):
-        try: out[key]=json.loads(out.get(key) or '[]')
-        except (ValueError,TypeError):out[key]=[]
-    out['completeness']=round(sum(bool(out.get(k)) for k in
-        ('name_exact','website','address','industry','size_raw','description','company_type','country','working_days','tech_stack'))/10*100)
-    out['is_hiring']=int(out.get('job_count',0)>0)
+    out = dict(row)
+    out['company'] = out.get('name')
+    out['company_slug'] = out.get('slug')
+    out['fetched_at'] = out.get('built_at')
+    out['source'] = ''
+    for key in ('tech_stack', 'public_links', 'sources', 'provinces'):
+        try:
+            value = json.loads(out.get(key) or '[]')
+        except (ValueError, TypeError):
+            value = []
+        out[key] = value if isinstance(value, list) else []
+    if out['sources']:
+        out['source'] = out['sources'][0]
+    out['is_hiring'] = int((out.get('job_count') or 0) > 0)
     return out
 
 
@@ -181,49 +191,46 @@ def api_companies(q: str='',source: str='',bucket: str='',hiring: int=0,it_only:
                   limit: int=Query(100,ge=1,le=500),offset: int=Query(0,ge=0)):
     where,params=_company_filter(q,source,bucket,hiring,it_only,city,missing_fields,missing_mode)
     conn=db()
-    ctes, cfrm, cparams = _jobs_by_company_ctes(city)
-    total=conn.execute(ctes+f'SELECT count(*) FROM {cfrm} WHERE {where}',cparams+params).fetchone()[0]
-    rows=conn.execute(ctes + f"SELECT d.*, COALESCE(ju.n, jn.n, 0) job_count FROM {cfrm} "
-                      f"WHERE {where} ORDER BY job_count DESC, (d.it_status!='unknown') DESC, d.name LIMIT ? OFFSET ?",
-                      cparams + params + [limit, offset]).fetchall()
-    result=[_company_row(r) for r in rows]
-    _attach_hiring_roles(conn, result, city)
-    conn.close()
-    return {'total':total,'companies':result,
-            'count_semantics':'source profiles; may overlap across sources'}
+    try:
+        company_index.ensure_ready(conn)
+        ctes, cparams = _company_jobs_cte(city)
+        total=conn.execute(ctes + f" SELECT count(*) FROM company_groups g"
+                            f" LEFT JOIN j ON j.company_key=g.company_key WHERE {where}",
+                            cparams+params).fetchone()[0]
+        rows=conn.execute(ctes + f" SELECT g.*, COALESCE(j.n, 0) job_count"
+                            f" FROM company_groups g"
+                            f" LEFT JOIN j ON j.company_key=g.company_key"
+                            f" WHERE {where} ORDER BY job_count DESC, g.name"
+                            f" LIMIT ? OFFSET ?",
+                            cparams+params+[limit, offset]).fetchall()
+        result=[_company_row(r) for r in rows]
+        _attach_hiring_roles(conn, result, city)
+        return {'total':total,'companies':result,
+                'count_semantics':'canonical company groups; source profiles merged'}
+    finally:
+        conn.close()
 
 
 def _attach_hiring_roles(conn: sqlite3.Connection, companies: list[dict], city: str = ''):
-    """Gắn `hiring_roles` (top category đang tuyển + số) và `hiring_role_tags`
-    (slug hướng ứng tuyển) cho các công ty của trang hiện tại — 2 truy vấn IN
-    cho ~limit công ty, không đụng vào phần phân trang/sắp xếp."""
+    """Gắn top category + role tags cho các công ty của trang hiện tại."""
     if not companies:
         return
-    open_c = details.open_condition()
+    open_c = details.open_condition("jobs")
     city_cond = " AND province_matches(jobs.city,?,0)=1" if city else ""
     city_params = [city] if city else []
-    name_keys: dict[str, set] = {}
-    url_keys: dict[str, set] = {}
-    for c in companies:
-        name_keys.setdefault(c["source"], set()).add(c["name"])
-        if c["detail_url"]:
-            url_keys.setdefault(c["source"], set()).add(c["detail_url"])
-    by_name: dict[tuple, list] = {}
-    by_url: dict[tuple, list] = {}
-    for col, keys, into in (("company", name_keys, by_name), ("company_url", url_keys, by_url)):
-        for s, vals in keys.items():
-            marks = ",".join("?" * len(vals))
-            for j in conn.execute(
-                    f"SELECT source, source_id, {col} AS k, title, category FROM jobs "
-                    f"WHERE {open_c} AND source=? AND {col} IN ({marks}){city_cond}",
-                    [s, *vals] + city_params):
-                into.setdefault((j["source"], j["k"]), []).append(j)
+    keys = [c["company_key"] for c in companies]
+    marks = ",".join("?" * len(keys))
+    by_key: dict[str, list] = {}
+    for j in conn.execute(
+            f"SELECT company_key, title, category FROM jobs"
+            f" WHERE {open_c} AND jobs.is_it=1 AND company_key IN ({marks}){city_cond}",
+            keys + city_params):
+        by_key.setdefault(j["company_key"], []).append(j)
     slugs = list(roles.names())
     for c in companies:
-        js = by_url.get((c["source"], c["detail_url"] or "")) or by_name.get((c["source"], c["name"]), [])
         cats: dict[str, int] = {}
         tags: set[str] = set()
-        for j in js:
+        for j in by_key.get(c["company_key"], []):
             if j["category"]:
                 cats[j["category"]] = cats.get(j["category"], 0) + 1
             for slug in slugs:
@@ -237,16 +244,21 @@ def _attach_hiring_roles(conn: sqlite3.Connection, companies: list[dict], city: 
 def export_companies(q: str='',source: str='',bucket: str='',hiring: int=0,it_only: int=0,city: str='',missing_fields: str='',missing_mode: str='all'):
     import csv,io
     where,params=_company_filter(q,source,bucket,hiring,it_only,city,missing_fields,missing_mode)
-    ctes, cfrm, cparams = _jobs_by_company_ctes(city)
+    ctes, cparams = _company_jobs_cte(city)
     def generate():
         conn=db()
         try:
-            fields=['source','slug','name','name_exact','detail_url','website','address','industry','size_raw',
-                    'description','company_type','country','working_days','overtime','tech_stack','benefits',
-                    'public_links','it_status','it_evidence','enriched_at','enrichment_error']
+            company_index.ensure_ready(conn)
+            fields=['company_key','name','sources','detail_url','website','address','industry','size_raw',
+                    'size_min','size_max','num_employees','bucket','description','company_type','country',
+                    'working_days','overtime','tech_stack','public_links','it_status','it_evidence',
+                    'profile_count','completeness','built_at']
             buf=io.StringIO();writer=csv.writer(buf);writer.writerow(fields)
             yield '\ufeff'+buf.getvalue()
-            for row in conn.execute(ctes+'SELECT '+','.join('d.'+f for f in fields)+f' FROM {cfrm} WHERE {where}',cparams+params):
+            rows = conn.execute(ctes + ' SELECT ' + ','.join('g.'+f for f in fields) +
+                                ' FROM company_groups g LEFT JOIN j ON j.company_key=g.company_key'
+                                f' WHERE {where} ORDER BY g.name', cparams+params)
+            for row in rows:
                 buf.seek(0);buf.truncate(0)
                 # Spreadsheet-safe export of untrusted source text.
                 writer.writerow([("'"+v if isinstance(v,str) and v.startswith(('=','+','-','@')) else v) for v in row])
@@ -259,23 +271,44 @@ def export_companies(q: str='',source: str='',bucket: str='',hiring: int=0,it_on
 @app.get('/api/company-stats')
 def api_company_stats(q: str='',source: str='',bucket: str='',hiring: int=0,it_only: int=0,city: str='',missing_fields: str='',missing_mode: str='all'):
     where,params=_company_filter(q,source,bucket,hiring,it_only,city,missing_fields,missing_mode)
-    ctes, cfrm, cparams = _jobs_by_company_ctes(city)
+    ctes, cparams = _company_jobs_cte(city)
     conn=db()
-    row=conn.execute(ctes+f"SELECT count(*) total, sum(NOT ({_COMPANY_MISSING['size']})) enriched, "
-                     f"sum(NOT ({_COMPANY_MISSING['website']})) websites, "
-                     f"sum(NOT ({_COMPANY_MISSING['address']})) addresses, sum(it_status!='unknown') it_profiles, "
-                     f"sum(enrichment_error IS NOT NULL) errors FROM {cfrm} WHERE {where}",cparams+params).fetchone()
-    result={key:(value or 0) for key,value in dict(row).items()}
-    missing_counts=conn.execute(ctes+f'SELECT '+','.join(f'SUM({condition}) AS {field}' for field,condition in _COMPANY_MISSING.items())+
-                               f' FROM {cfrm} WHERE {where}',cparams+params).fetchone()
-    result['missing_counts']={key:(value or 0) for key,value in dict(missing_counts).items()}
-    # where đã chứa điều kiện hiring (COALESCE(ju.n,jn.n,0)>0) khi hiring=1
-    result['hiring']=conn.execute(ctes+f'SELECT count(*) FROM {cfrm} WHERE {where} AND COALESCE(ju.n,jn.n,0)>0',cparams+params).fetchone()[0]
-    result['buckets']=[dict(r) for r in conn.execute(ctes+f"SELECT d.bucket,count(*) n FROM {cfrm} WHERE {where} AND d.bucket IS NOT NULL GROUP BY 1",cparams+params)]
-    result['by_source']=[dict(r) for r in conn.execute(ctes+f'SELECT d.source,count(*) n,sum(d.enriched_at IS NOT NULL) checked FROM {cfrm} WHERE {where} GROUP BY 1',cparams+params)]
-    result['count_semantics']='source profiles, not unique legal entities'
-    conn.close()
-    return result
+    try:
+        company_index.ensure_ready(conn)
+        base = (" FROM company_groups g"
+                " LEFT JOIN j ON j.company_key=g.company_key"
+                f" WHERE {where}")
+        row=conn.execute(ctes + " SELECT count(*) total,"
+                         " sum(CASE WHEN COALESCE(g.bucket,'')<>'' THEN 1 ELSE 0 END) enriched,"
+                         " sum(CASE WHEN COALESCE(g.website,'')<>'' THEN 1 ELSE 0 END) websites,"
+                         " sum(CASE WHEN COALESCE(g.address,'')<>'' THEN 1 ELSE 0 END) addresses,"
+                         " sum(CASE WHEN g.it_status!='unknown' THEN 1 ELSE 0 END) it_profiles,"
+                         " sum(CASE WHEN COALESCE(j.n,0)>0 THEN 1 ELSE 0 END) hiring"
+                         + base, cparams+params).fetchone()
+        result={key:(value or 0) for key,value in dict(row).items()}
+        missing_counts=conn.execute(ctes + ' SELECT ' + ','.join(
+            f'SUM(CASE WHEN {condition} THEN 1 ELSE 0 END) AS {field}'
+            for field,condition in _COMPANY_MISSING.items()) + base,
+            cparams+params).fetchone()
+        result['missing_counts']={key:(value or 0) for key,value in dict(missing_counts).items()}
+        where_b, params_b = _company_filter(q, source, "", hiring, it_only, city,
+                                            missing_fields, missing_mode)
+        result['buckets']=[dict(r) for r in conn.execute(
+            ctes + " SELECT g.bucket,count(*) n FROM company_groups g"
+            " LEFT JOIN j ON j.company_key=g.company_key"
+            f" WHERE {where_b} AND COALESCE(g.bucket,'')<>'' GROUP BY 1",
+            cparams+params_b)]
+        result['by_source']=[dict(r) for r in conn.execute(
+            ctes + " SELECT d.source,count(*) n,"
+            " sum(CASE WHEN d.enriched_at IS NOT NULL THEN 1 ELSE 0 END) checked"
+            " FROM company_directory d"
+            " JOIN company_groups g ON g.company_key=d.company_key"
+            " LEFT JOIN j ON j.company_key=g.company_key"
+            f" WHERE {where} GROUP BY 1", cparams+params)]
+        result['count_semantics']='canonical company groups; source profiles merged'
+        return result
+    finally:
+        conn.close()
 
 
 # Trạng thái review của job (inbox model) — map sang điều kiện SQL trên job_marks.
@@ -297,111 +330,88 @@ def api_jobs(limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)
              q: str = "", category: str = "", exp: str = "", tag: str = "",
              skill: str = "", level: str = "", salary_min: float = 0,
              it_only: int = 1, show_hidden: int = 0, company_size: str = "",
-             since_hours: int = 336, sort: str = "auto", relevance_min: int = 0,
-             mark: str = "all", company: str = "", status: str = "open", city: str = "", work_mode: str = "",
+             since_hours: int = 336, sort: str = "posted", relevance_min: int = 0,
+             mark: str = "all", company: str = "", company_url: str = "", company_key: str = "",
+             status: str = "open", city: str = "", work_mode: str = "",
              role: str = "", first_seen_hours: int = 0, first_seen_today: int = 0):
-    """Bảng đồng nhất xuyên nguồn. `mark` = trạng thái review (unseen/viewed/
-    applied/hidden/all); `relevance_min` = ngưỡng khớp profile CV;
-    `role` = danh sách hướng ứng tuyển (de,backend,fullstack,ds)."""
+    """Bảng đồng nhất xuyên nguồn. `company_key` là khóa công ty duy nhất, dùng
+    chung với company card và bộ lọc quy mô; `mark` là trạng thái review."""
     conn = db()
-    frm, where_s, params, use_fts = _filtered(
-        q=q, source=source, category=category, exp=exp, tag=tag, skill=skill,
-        level=level, salary_min=salary_min, it_only=it_only,
-        since_hours=since_hours, company_size=company_size,
-        relevance_min=relevance_min, company=company, status=status, city=city, work_mode=work_mode,
-        role=role, first_seen_hours=first_seen_hours, first_seen_today=first_seen_today)
-    # Luôn JOIN marks: cần viewed/applied/hidden cho lọc + hiển thị
-    if "job_marks" not in frm:
-        frm += " LEFT JOIN job_marks ON job_marks.source=jobs.source AND job_marks.source_id=jobs.source_id"
-    base_where = where_s
-    if mark in _MARK_CONDS:
-        base_where += f" AND {_MARK_CONDS[mark]}"
-    elif not show_hidden:
-        base_where += " AND COALESCE(job_marks.hidden,0)=0"
-    if sort == "posted":
-        order = "julianday(jobs.posted_at) DESC NULLS LAST"
-    elif sort == "new":
-        order = "jobs.last_seen_at DESC"
-    elif sort == "salary":
-        order = "jobs.salary_max DESC NULLS LAST"
-    elif sort == "relevance" or (sort == "auto" and not use_fts):
-        # mặc định: job khớp profile CV trước, rồi mới đăng trước
-        order = "COALESCE(jobs.relevance, 0) DESC, jobs.posted_at DESC NULLS LAST"
-    else:
-        # search từ khóa: khớp từ khóa trước, điểm profile cộng thêm
-        order = "bm25(jobs_fts), COALESCE(jobs.relevance, 0) DESC"
-    total = conn.execute(f"SELECT count(*) FROM {frm} WHERE {base_where}", params).fetchone()[0]
-    rows = conn.execute(
-        f"""SELECT jobs.source, jobs.source_id, jobs.title, jobs.company, jobs.url,
-                   jobs.city, jobs.salary, jobs.experience, jobs.exp_min, jobs.category,
-                   jobs.tags, jobs.skills, jobs.is_it, jobs.level,
-                   jobs.salary_min, jobs.salary_max,
-                   jobs.posted_text, jobs.posted_at,
-                   jobs.relevance, jobs.matched,
-                   jobs.first_seen_at, jobs.last_seen_at, jobs.is_new,
-                   jobs.status, jobs.status_reason, jobs.valid_through, jobs.date_source,
-                   jobs.detail_checked_at, jobs.work_mode, jobs.employment_type, jobs.company_url,
-                   CASE WHEN {details.open_condition()} THEN 'open'
-                        WHEN jobs.status='closed' OR julianday(jobs.valid_through)<julianday('now') THEN 'closed'
-                        ELSE 'unknown' END AS effective_status,
-                   COALESCE(job_marks.viewed,0) as viewed,
-                   COALESCE(job_marks.hidden,0) as hidden,
-                   COALESCE(job_marks.applied,0) as applied,
-                   COALESCE(job_marks.starred,0) as starred
-             FROM {frm} WHERE {base_where} ORDER BY {order} LIMIT ? OFFSET ?""",
-        params + [limit, offset],
-    ).fetchall()
-    rows = _attach_company_info(conn, rows)
-    conn.close()
-    return JSONResponse({
-        "total": total,
-        "jobs": [{**dict(r), "tags": json.loads(r["tags"] or "[]"),
-                  "skills": json.loads(r["skills"] or "[]"),
-                  "matched": json.loads(r["matched"] or "[]")} for r in rows],
-    })
-
-
-def _q_like(x: str) -> str:
-    return f"%{x}%"
-
-
-def _attach_company_info(conn: sqlite3.Connection, rows: list) -> list[dict]:
-    """Bổ sung size_raw/bucket/num_employees cho TRANG hiện tại (≤ limit job) bằng
-    2 truy vấn IN đều đẳng — thay 3 subquery tương quan trước đây vốn quét toàn bộ
-    65k dòng company_directory cho từng job (nguyên nhân /api/jobs chậm ~70s)."""
-    if not rows:
-        return []
-    url_keys: dict[str, set] = {}
-    name_keys: dict[str, set] = {}
-    for r in rows:
-        if r["company_url"]:
-            url_keys.setdefault(r["source"], set()).add(r["company_url"])
-        if r["company"]:
-            name_keys.setdefault(r["source"], set()).add(r["company"])
-    # dict giữ bản enriched_at mới nhất trước (ORDER BY enriched_at DESC, first-wins)
-    by_url: dict[tuple, sqlite3.Row] = {}
-    by_name: dict[tuple, sqlite3.Row] = {}
-    for col, keys, into in (("detail_url", url_keys, by_url), ("name", name_keys, by_name)):
-        for s, vals in keys.items():
-            marks = ",".join("?" * len(vals))
-            for d in conn.execute(
-                    f"SELECT source, {col} AS k, size_raw, bucket, num_employees FROM company_directory "
-                    f"WHERE source=? AND {col} IN ({marks}) ORDER BY enriched_at DESC", (s, *vals)):
-                into.setdefault((d["source"], d["k"]), d)
-    out = []
-    for r in rows:
-        d = by_url.get((r["source"], r["company_url"])) or by_name.get((r["source"], r["company"]))
-        out.append({**dict(r),
-                    "company_size_raw": d["size_raw"] if d else None,
-                    "company_bucket": d["bucket"] if d else None,
-                    "company_num_employees": d["num_employees"] if d else None})
-    return out
+    try:
+        company_index.ensure_ready(conn)
+        frm, where_s, params, use_fts = _filtered(
+            q=q, source=source, category=category, exp=exp, tag=tag, skill=skill,
+            level=level, salary_min=salary_min, it_only=it_only,
+            since_hours=since_hours, company_size=company_size,
+            relevance_min=relevance_min, company=company, company_url=company_url,
+            company_key=company_key, status=status, city=city, work_mode=work_mode,
+            role=role, first_seen_hours=first_seen_hours, first_seen_today=first_seen_today)
+        # Luôn JOIN marks + company_groups: cùng company_key, cùng bộ lọc.
+        if "job_marks" not in frm:
+            frm += " LEFT JOIN job_marks ON job_marks.source=jobs.source AND job_marks.source_id=jobs.source_id"
+        frm += " LEFT JOIN company_groups g ON g.company_key=jobs.company_key"
+        base_where = where_s
+        if mark in _MARK_CONDS:
+            base_where += f" AND {_MARK_CONDS[mark]}"
+        elif not show_hidden:
+            base_where += " AND COALESCE(job_marks.hidden,0)=0"
+        if sort == "new":
+            order = "jobs.last_seen_at DESC"
+        elif sort == "discovered":
+            order = "julianday(jobs.first_seen_at) DESC"
+        elif sort == "salary":
+            order = "jobs.salary_max DESC NULLS LAST"
+        elif sort == "size":
+            order = ("CASE g.bucket WHEN '<50' THEN 1 WHEN '50-100' THEN 2"
+                     " WHEN '101-150' THEN 3 WHEN '151-300' THEN 4"
+                     " WHEN '301-1000' THEN 5 WHEN '1000+' THEN 6 ELSE 7 END,"
+                     " g.name, julianday(jobs.posted_at) DESC NULLS LAST")
+        elif sort == "company":
+            order = "g.name, julianday(jobs.posted_at) DESC NULLS LAST"
+        elif sort == "relevance":
+            order = "COALESCE(jobs.relevance, 0) DESC, jobs.posted_at DESC NULLS LAST"
+        elif use_fts and sort in ("auto", ""):
+            order = "bm25(jobs_fts), jobs.posted_at DESC NULLS LAST"
+        else:
+            order = "julianday(jobs.posted_at) DESC NULLS LAST"
+        total = conn.execute(f"SELECT count(*) FROM {frm} WHERE {base_where}", params).fetchone()[0]
+        rows = conn.execute(
+            f"""SELECT jobs.source, jobs.source_id, jobs.title, jobs.company, jobs.url,
+                       jobs.city, jobs.salary, jobs.experience, jobs.exp_min, jobs.category,
+                       jobs.tags, jobs.skills, jobs.is_it, jobs.level,
+                       jobs.salary_min, jobs.salary_max,
+                       jobs.posted_text, jobs.posted_at,
+                       jobs.relevance, jobs.matched, jobs.company_key,
+                       jobs.first_seen_at, jobs.last_seen_at, jobs.is_new,
+                       jobs.status, jobs.status_reason, jobs.valid_through, jobs.date_source,
+                       jobs.detail_checked_at, jobs.work_mode, jobs.employment_type, jobs.company_url,
+                       g.size_raw AS company_size_raw, g.bucket AS company_bucket,
+                       g.num_employees AS company_num_employees,
+                       CASE WHEN {details.open_condition()} THEN 'open'
+                            WHEN jobs.status='closed' OR julianday(jobs.valid_through)<julianday('now') THEN 'closed'
+                            ELSE 'unknown' END AS effective_status,
+                       COALESCE(job_marks.viewed,0) as viewed,
+                       COALESCE(job_marks.hidden,0) as hidden,
+                       COALESCE(job_marks.applied,0) as applied,
+                       COALESCE(job_marks.starred,0) as starred
+                 FROM {frm} WHERE {base_where} ORDER BY {order} LIMIT ? OFFSET ?""",
+            params + [limit, offset],
+        ).fetchall()
+        return JSONResponse({
+            "total": total,
+            "jobs": [{**dict(r), "tags": json.loads(r["tags"] or "[]"),
+                      "skills": json.loads(r["skills"] or "[]"),
+                      "matched": json.loads(r["matched"] or "[]")} for r in rows],
+        })
+    finally:
+        conn.close()
 
 
 def _filtered(*, q: str = "", source: str = "", category: str = "", exp: str = "",
               tag: str = "", skill: str = "", level: str = "", salary_min: float = 0,
               it_only: int = 1, since_hours: int = 336, company_size: str = "",
-              relevance_min: int = 0, company: str = "", status: str = "open", city: str = "",
+              relevance_min: int = 0, company: str = "", company_url: str = "",
+              company_key: str = "", status: str = "open", city: str = "",
               work_mode: str = "", role: str = "", first_seen_hours: int = 0,
               first_seen_today: int = 0):
     """Helper dùng chung: build FROM/WHERE cho mọi endpoint (jobs/stats/trend/meta)
@@ -438,9 +448,19 @@ def _filtered(*, q: str = "", source: str = "", category: str = "", exp: str = "
     if source:
         where.append("jobs.source=?")
         params.append(source)
-    if company:
-        where.append("jobs.company=?")
-        params.append(company)
+    if company_key:
+        where.append("jobs.company_key=?")
+        params.append(company_key)
+    elif company:
+        if company_url:
+            where.append("(jobs.company=? OR jobs.company_url=?)")
+            params.extend([company, company_url])
+        else:
+            where.append("jobs.company=?")
+            params.append(company)
+    elif company_url:
+        where.append("jobs.company_url=?")
+        params.append(company_url)
     if category:
         where.append("jobs.category=?")
         params.append(category)
@@ -478,13 +498,10 @@ def _filtered(*, q: str = "", source: str = "", category: str = "", exp: str = "
                      "datetime('now','+7 hours','start of day','-7 hours'))"
                      " AND julianday(jobs.first_seen_at) <= julianday('now')")
     if company_size:
-        # 2 EXISTS tách bạch (không OR trong 1 subquery) để mỗi nhánh dùng được
-        # index (source,name)/(source,detail_url) — bộ lọc quy mô trong Inbox.
-        where.append("(EXISTS (SELECT 1 FROM company_directory d WHERE d.source=jobs.source"
-                     " AND d.detail_url=jobs.company_url AND d.bucket=?)"
-                     " OR EXISTS (SELECT 1 FROM company_directory d WHERE d.source=jobs.source"
-                     " AND d.name=jobs.company AND d.bucket=?))")
-        params.extend([company_size, company_size])
+        # Cùng bucket với company card: một company_key duy nhất, không OR.
+        where.append("EXISTS (SELECT 1 FROM company_groups g"
+                     " WHERE g.company_key=jobs.company_key AND g.bucket=?)")
+        params.append(company_size)
     return frm, " AND ".join(where), params, use_fts
 
 
@@ -523,15 +540,18 @@ def _exp_cond(bucket: str) -> str | None:
 def api_meta(q: str = "", source: str = "",
              category: str = "", exp: str = "", tag: str = "", skill: str = "",
              level: str = "", salary_min: float = 0, it_only: int = 1,
-             since_hours: int = 336, relevance_min: int = 0, company: str = "", status: str = "open",
+             since_hours: int = 336, relevance_min: int = 0, company: str = "",
+             company_url: str = "", company_key: str = "", status: str = "open",
              city: str = "", work_mode: str = "", company_size: str = "", role: str = "",
              first_seen_hours: int = 0, first_seen_today: int = 0):
     """Facets (counts) cũng tính trên tập đã lọc — chọn filter nào, mọi số đều theo."""
     conn = db()
+    company_index.ensure_ready(conn)
     frm, where_s, params, _ = _filtered(
         q=q, source=source, category=category, exp=exp, tag=tag, skill=skill,
         level=level, salary_min=salary_min, it_only=it_only, since_hours=since_hours, company_size=company_size,
-        relevance_min=relevance_min, company=company, status=status, city=city, work_mode=work_mode,
+        relevance_min=relevance_min, company=company, company_url=company_url,
+        company_key=company_key, status=status, city=city, work_mode=work_mode,
         role=role, first_seen_hours=first_seen_hours, first_seen_today=first_seen_today)
     # Một pass duy nhất cho tags + skills (trước đây 2 pass × 5000 dòng)
     tag_counts: dict[str, int] = {}
@@ -582,26 +602,33 @@ def api_meta(q: str = "", source: str = "",
             {"value": lv, "n": level_rows.get(lv, 0)}
             for lv in _LEVELS
         ],
-        # Số job theo quy mô công ty (bucket) trên cùng bộ lọc — cho chip Quy mô
-        # CT trong Inbox; mỗi bucket 1 query EXISTS đã index.
-        "company_sizes": [
-            {"bucket": b, "n": conn.execute(
-                f"SELECT count(*) FROM {frm} WHERE {where_s} AND "
-                "(EXISTS (SELECT 1 FROM company_directory d WHERE d.source=jobs.source"
-                " AND d.detail_url=jobs.company_url AND d.bucket=?)"
-                " OR EXISTS (SELECT 1 FROM company_directory d WHERE d.source=jobs.source"
-                " AND d.name=jobs.company AND d.bucket=?))",
-                params + [b, b]).fetchone()[0]}
-            for b in _COMPANY_BUCKETS
-        ],
+        # Số job theo quy mô công ty trên cùng bộ lọc — cùng company_key.
+        "company_sizes": [],
     }
+    # Facet quy mô phải bỏ chính filter quy mô hiện tại, nếu không các bucket
+    # khác sẽ về 0 khi người dùng chọn 1 bucket.
+    frm_s, where_sz, params_sz, _ = _filtered(
+        q=q, source=source, category=category, exp=exp, tag=tag, skill=skill,
+        level=level, salary_min=salary_min, it_only=it_only, since_hours=since_hours,
+        company_size="", relevance_min=relevance_min, company=company,
+        company_url=company_url, company_key=company_key, status=status, city=city,
+        work_mode=work_mode, role=role, first_seen_hours=first_seen_hours,
+        first_seen_today=first_seen_today)
+    size_rows = dict(conn.execute(
+        f"SELECT g.bucket, count(*) n FROM {frm_s}"
+        f" JOIN company_groups g ON g.company_key=jobs.company_key"
+        f" WHERE {where_sz} AND COALESCE(g.bucket,'')<>'' GROUP BY 1",
+        params_sz).fetchall())
+    out["company_sizes"] = [{"bucket": b, "n": size_rows.get(b, 0)}
+                            for b in _COMPANY_BUCKETS]
     # Số job theo từng hướng ứng tuyển — tính trên cùng bộ lọc NHƯNG bỏ `role`
     # để badge của từng role luôn hiển thị đúng số job sẽ nhận được khi chọn.
     frm_r, where_r, params_r, _ = _filtered(
         q=q, source=source, category=category, exp=exp, tag=tag, skill=skill,
         level=level, salary_min=salary_min, it_only=it_only, since_hours=since_hours,
         company_size=company_size, relevance_min=relevance_min, company=company,
-        status=status, city=city, work_mode=work_mode, first_seen_hours=first_seen_hours,
+        company_url=company_url, company_key=company_key, status=status, city=city,
+        work_mode=work_mode, first_seen_hours=first_seen_hours,
         first_seen_today=first_seen_today)
     out["role_counts"] = {
         slug: conn.execute(
@@ -617,16 +644,19 @@ def api_meta(q: str = "", source: str = "",
 def api_trend(days: int = Query(14, ge=1, le=60), q: str = "", source: str = "",
               category: str = "", exp: str = "", tag: str = "", skill: str = "",
               level: str = "", salary_min: float = 0, it_only: int = 1, relevance_min: int = 0,
-              company: str = "", status: str = "open", city: str = "", work_mode: str = "",
+              company: str = "", company_url: str = "", company_key: str = "",
+              status: str = "open", city: str = "", work_mode: str = "",
               company_size: str = "", since_hours: int = 336, role: str = "",
               first_seen_hours: int = 0, first_seen_today: int = 0):
     """Trend việc mới/ngày — tôn trọng filter hiện tại (trừ since_hours)."""
     since = (datetime.now().astimezone() - timedelta(days=days)).isoformat()
     conn = db()
+    company_index.ensure_ready(conn)
     frm, where_s, params, _ = _filtered(
         q=q, source=source, category=category, exp=exp, tag=tag, skill=skill,
         level=level, salary_min=salary_min, it_only=it_only, company_size=company_size, since_hours=since_hours,
-        relevance_min=relevance_min, company=company, status=status, city=city, work_mode=work_mode,
+        relevance_min=relevance_min, company=company, company_url=company_url,
+        company_key=company_key, status=status, city=city, work_mode=work_mode,
         role=role, first_seen_hours=first_seen_hours, first_seen_today=first_seen_today)
     rows = conn.execute(
         f"""SELECT date(jobs.posted_at,'+7 hours') d, jobs.source, count(*) n
@@ -650,15 +680,18 @@ def api_trend(days: int = Query(14, ge=1, le=60), q: str = "", source: str = "",
 def api_stats(q: str = "", source: str = "",
               category: str = "", exp: str = "", tag: str = "", skill: str = "",
               level: str = "", salary_min: float = 0, it_only: int = 1,
-              since_hours: int = 336, relevance_min: int = 0, company: str = "", status: str = "open",
+              since_hours: int = 336, relevance_min: int = 0, company: str = "",
+              company_url: str = "", company_key: str = "", status: str = "open",
               city: str = "", work_mode: str = "", company_size: str = "", role: str = "",
               first_seen_hours: int = 0, first_seen_today: int = 0):
     """Mọi KPI + chart phân bố đều tính trên tập đã lọc (giống danh sách job)."""
     conn = db()
+    company_index.ensure_ready(conn)
     frm, where_s, params, _ = _filtered(
         q=q, source=source, category=category, exp=exp, tag=tag, skill=skill,
         level=level, salary_min=salary_min, it_only=it_only, since_hours=since_hours, company_size=company_size,
-        relevance_min=relevance_min, company=company, status=status, city=city, work_mode=work_mode,
+        relevance_min=relevance_min, company=company, company_url=company_url,
+        company_key=company_key, status=status, city=city, work_mode=work_mode,
         role=role, first_seen_hours=first_seen_hours, first_seen_today=first_seen_today)
     # Lưu ý thứ tự bind params: placeholder trong SELECT đứng trước WHERE
     ts24 = (datetime.now().astimezone() - timedelta(hours=24)).isoformat()
@@ -669,8 +702,8 @@ def api_stats(q: str = "", source: str = "",
     ).fetchone()
     out = {"total": total, "active": active or 0, "new_24h": last24 or 0,
            "companies": conn.execute(
-               f"SELECT count(DISTINCT jobs.company) FROM {frm} WHERE {where_s}"
-               " AND jobs.company != ''", params).fetchone()[0],
+               f"SELECT count(DISTINCT jobs.company_key) FROM {frm} WHERE {where_s}"
+               " AND jobs.company_key IS NOT NULL", params).fetchone()[0],
            "generated_at": datetime.now().isoformat(timespec="seconds")}
     for label, sql in {
         "top_exp": f"""SELECT

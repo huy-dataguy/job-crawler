@@ -1,46 +1,43 @@
 #!/usr/bin/env bash
 # Deploy production lên Vercel: API (api/index.py → serverless) + SPA (frontend/dist).
-# Nạp biến môi trường từ .env (Supabase + auth) rồi `vercel --prod`.
+# Nạp biến môi trường từ .env (Neon + auth) rồi `vercel --prod`.
 # Lần đầu chạy sẽ hỏi liên kết project — chấp nhận default.
-# Lưu ý: đổi GIÁ TRỊ biến thì phải `vercel env rm <tên> production preview` trước,
-# script chỉ add khi biến chưa tồn tại.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 set -a; source .env; set +a
-: "${SUPABASE_DB_URL:?Thêm SUPABASE_DB_URL vào .env}"
-: "${SUPABASE_URL:?Thêm SUPABASE_URL vào .env}"
-: "${SUPABASE_PUBLISHABLE_KEY:?Thêm SUPABASE_PUBLISHABLE_KEY vào .env}"
-: "${ALLOWED_EMAIL:?Thêm ALLOWED_EMAIL vào .env}"
-: "${VITE_SUPABASE_URL:?Thêm VITE_SUPABASE_URL vào .env}"
-: "${VITE_SUPABASE_ANON_KEY:?Thêm VITE_SUPABASE_ANON_KEY vào .env}"
-: "${VITE_ALLOWED_EMAIL:?Thêm VITE_ALLOWED_EMAIL vào .env}"
+: "${DATABASE_URL:?Thêm DATABASE_URL (Neon pooled) vào .env}"
+: "${AUTH_USERNAME:?Thêm AUTH_USERNAME vào .env}"
+: "${AUTH_PASSWORD_HASH:?Thêm AUTH_PASSWORD_HASH vào .env}"
+: "${SESSION_SECRET:?Thêm SESSION_SECRET vào .env}"
+
+case "$AUTH_PASSWORD_HASH" in
+  pbkdf2_sha256\$*) ;;
+  *)
+    echo "AUTH_PASSWORD_HASH sai định dạng — chạy: .venv/bin/python scripts/hash_password.py '<mat-khau>'" >&2
+    exit 1
+    ;;
+esac
 
 if ! vercel whoami >/dev/null 2>&1; then
   echo "Chưa đăng nhập Vercel — chạy: vercel login  (rồi gọi lại script này)" >&2
   exit 1
 fi
 
-# env cho deployment (chạy 1 lần là đủ; lặp lại không hại — biến đã có sẽ báo
-# lỗi và được bỏ qua; ĐỔI GIÁ TRỊ thì vercel env rm <tên> trước).
-# CLI 54 không nhận nhiều target cùng lệnh nữa → add từng target một.
-# VITE_* cần ở môi trường build để Vite nhúng vào bundle; DATABASE_URL cho
-# function runtime; SUPABASE_URL/PUBLISHABLE_KEY/ALLOWED_EMAIL để verify token.
+# Env cho deployment. CLI 54: `--value` + `--yes` để chạy non-interactive,
+# `--force` để ghi đè giá trị cũ. DATABASE_URL cho function runtime; phần auth
+# cho API login username/password.
 for kv in \
-  "DATABASE_URL=$SUPABASE_DB_URL" \
-  "SUPABASE_URL=$SUPABASE_URL" \
-  "SUPABASE_PUBLISHABLE_KEY=$SUPABASE_PUBLISHABLE_KEY" \
-  "ALLOWED_EMAIL=$ALLOWED_EMAIL" \
-  "VITE_SUPABASE_URL=$VITE_SUPABASE_URL" \
-  "VITE_SUPABASE_ANON_KEY=$VITE_SUPABASE_ANON_KEY" \
-  "VITE_ALLOWED_EMAIL=$VITE_ALLOWED_EMAIL"; do
-  for target in production preview; do
-    vercel env add "${kv%%=*}" "$target" <<< "${kv#*=}" 2>&1 | grep -v "Removed trailing newline" || true
-  done
+  "DATABASE_URL=$DATABASE_URL" \
+  "AUTH_USERNAME=$AUTH_USERNAME" \
+  "AUTH_PASSWORD_HASH=$AUTH_PASSWORD_HASH" \
+  "SESSION_SECRET=$SESSION_SECRET"; do
+  vercel env add "${kv%%=*}" production --value "${kv#*=}" --yes --force 2>&1 \
+    | grep -vE "Removed trailing newline|Retrieving project" || true
 done
 
 if [ ! -d .vercel ]; then
   vercel link
 fi
 vercel --prod
-echo "Xong. Kiểm tra (kỳ vọng 401): curl -s -o /dev/null -w '%{http_code}\n' <URL>/api/health"
+echo "Xong. Kiểm tra: curl -s -o /dev/null -w '%{http_code}\\n' <URL>/api/health  # kỳ vọng 401"

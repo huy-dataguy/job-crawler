@@ -68,46 +68,59 @@ bad=$((bad + $(echo "$sec3" | grep -c '^BAD')))
 ok=$((ok + $(echo "$sec3" | grep -c '^OK')))
 echo
 
-echo "═══ 4. Sync lên Supabase vừa chạy OK? ═══"
+echo "═══ 4. Sync lên Neon vừa chạy OK? ═══"
 last_sync=$(.venv/bin/python -c "
 import json, pathlib
-p = pathlib.Path('data/supabase_sync_state.json')
+p = pathlib.Path('data/neon_sync_state.json')
 print(json.loads(p.read_text()).get('last_sync', '')) if p.exists() else None" 2>/dev/null)
 if [ -n "$last_sync" ]; then
   m=$(age_min "$last_sync")
   if [ "$m" -lt 35 ] 2>/dev/null; then
     mark ok "sync OK cuối: $last_sync (${m} phút trước)"
   else
-    mark bad "sync cũ ${m} phút (>35) — chạy tay: source .env && .venv/bin/python scripts/sync_supabase.py"
+    mark bad "sync cũ ${m} phút (>35) — chạy tay: source .env && .venv/bin/python scripts/sync_neon.py"
   fi
 else
-  mark bad "chưa có state sync — chạy tay: source .env && .venv/bin/python scripts/sync_supabase.py"
+  mark bad "chưa có state sync — chạy tay: source .env && .venv/bin/python scripts/sync_neon.py"
 fi
 
-echo "═══ 5. Đầu cuối: data trên cloud tươi cỡ nào? ═══"
+echo "═══ 5. Đầu cuối: cloud có bám kịp SQLite local? ═══"
 set -a; source .env 2>/dev/null; set +a
-if [ -n "$SUPABASE_DB_URL" ]; then
-  result=$(.venv/bin/python - <<'EOF' 2>/dev/null
-import psycopg2, os
+NEON_URL="${DATABASE_URL:-${DATABASE_URL_UNPOOLED:-}}"
+if [ -n "$NEON_URL" ]; then
+  result=$(NEON_URL="$NEON_URL" .venv/bin/python - <<'EOF' 2>/dev/null
+import os, sqlite3
 from datetime import datetime, timezone
-conn = psycopg2.connect(os.environ["SUPABASE_DB_URL"], connect_timeout=10)
-cur = conn.cursor()
-cur.execute("SELECT max(last_seen_at) FROM jobs")
-fresh = cur.fetchone()[0]
-mins = int((datetime.now(fresh.tzinfo) - fresh).total_seconds() // 60)
-cur.execute("SELECT count(*) FROM jobs")
-print(f"{mins}|{cur.fetchone()[0]}")
-conn.close()
+import psycopg2
+
+def age_min(ts):
+    if ts is None:
+        return 999999
+    if isinstance(ts, str):
+        ts = datetime.fromisoformat(ts)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return int((datetime.now(ts.tzinfo) - ts).total_seconds() // 60)
+
+pg = psycopg2.connect(os.environ["NEON_URL"], connect_timeout=10)
+cur = pg.cursor()
+cur.execute("SELECT max(last_seen_at), count(*) FROM jobs")
+cloud_ts, n = cur.fetchone()
+pg.close()
+local = sqlite3.connect("file:data/job_crawler.db?mode=ro", uri=True)
+local_ts = local.execute("SELECT max(last_seen_at) FROM jobs").fetchone()[0]
+local.close()
+print(f"{age_min(cloud_ts)}|{age_min(local_ts)}|{n}")
 EOF
 )
-  mins="${result%%|*}"; njobs="${result##*|}"
-  if [ -n "$mins" ] && [ "$mins" -lt 60 ] 2>/dev/null; then
-    mark ok "cloud vừa nhận data ${mins} phút trước (${njobs} job)"
+  cloud_age="${result%%|*}"; rest="${result#*|}"; local_age="${rest%%|*}"; njobs="${rest##*|}"
+  if [ -n "$cloud_age" ] && [ -n "$local_age" ] && [ "$cloud_age" -le $((local_age + 15)) ] 2>/dev/null; then
+    mark ok "Neon bám local: cloud ${cloud_age} phút / local ${local_age} phút (${njobs} job)"
   else
-    mark bad "data cloud cũ ${mins:-?} phút — sync chưa tới, xem mục 4"
+    mark bad "cloud cũ ${cloud_age:-?} phút vs local ${local_age:-?} phút — sync chưa tới, xem mục 4"
   fi
 else
-  mark bad "thiếu SUPABASE_DB_URL trong .env"
+  mark bad "thiếu DATABASE_URL trong .env"
 fi
 
 echo

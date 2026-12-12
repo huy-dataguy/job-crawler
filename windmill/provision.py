@@ -47,8 +47,8 @@ SCRIPTS = {
                     ".venv/bin/job-crawler topdev 2>&1"),
     "crawl_all": ("(tuỳ chọn) Crawl tuần tự 3 nguồn — dùng để test tay",
                   ".venv/bin/job-crawler all 2>&1"),
-    "sync_supabase": ("Sync SQLite → Supabase (production Vercel)",
-                      "timeout 280 .venv/bin/python scripts/sync_supabase.py 2>&1"),
+    "sync_neon": ("Sync SQLite → Neon Postgres (production Vercel)",
+                  "timeout 280 .venv/bin/python scripts/sync_neon.py 2>&1"),
     "companies": ("Làm giàu danh bạ công ty",
                   'JC_COMPANY_ENRICH_BUDGET="${JC_COMPANY_ENRICH_BUDGET:-200}" '
                   ".venv/bin/job-crawler companies 2>&1"),
@@ -74,7 +74,7 @@ SCHEDULES = [
     # Danh bạ 2 lần/ngày; sync mỗi giờ sau lượt crawl; health mỗi giờ.
     ("companies_am", "companies", "0 25 6 * * *"),
     ("companies_pm", "companies", "0 25 18 * * *"),
-    ("sync_hour", "sync_supabase", "0 20 * * * *"),
+    ("sync_hour", "sync_neon", "0 20 * * * *"),
     # Open-state recheck mỗi giờ: deep chỉ 1 lượt/ngày nên không đủ giữ 1.6k
     # job TopCV trong cửa sổ OPEN_CHECK_HOURS. :35 né crawl (:00-:04), sync
     # (:20) và health (:45).
@@ -162,14 +162,28 @@ def ensure_scripts(token: str) -> None:
 
 def ensure_schedules(token: str) -> None:
     code, existing = api("GET", "/api/w/jobcrawler/schedules/list", token)
-    have = {s["path"] for s in (existing or [])} if isinstance(existing, list) else set()
+    by_path = ({s["path"]: s for s in existing}
+               if isinstance(existing, list) else {})
     for name, script, cron in SCHEDULES:
         path = f"u/jobcrawler/{name}"
         body = {"path": path, "schedule": cron, "timezone": "Asia/Ho_Chi_Minh",
                 "script_path": f"u/jobcrawler/{script}", "is_flow": False,
                 "args": {}, "enabled": True, "no_flow_overlap": True}
-        if path in have:
-            # Cập nhật cron/script để workspace cũ nhận cấu hình mới.
+        cur = by_path.get(path)
+        if cur:
+            # `script_path` là bất biến với schedules/update → phải xoá + tạo
+            # lại khi đổi script (ví dụ sync_supabase → sync_neon).
+            if cur.get("script_path") != body["script_path"]:
+                code_d, err_d = api(
+                    "DELETE", f"/api/w/jobcrawler/schedules/delete/{path}", token)
+                if code_d >= 400:
+                    print(f"schedule {name}: xoá script cũ thất bại (HTTP {code_d}) {err_d}")
+                    continue
+                code_c, err_c = api("POST", "/api/w/jobcrawler/schedules/create", token, body)
+                print(f"schedule {name} ({cron}): tạo lại theo script mới (HTTP {code_c})"
+                      + (f" {err_c}" if code_c >= 400 else ""))
+                continue
+            # Cùng script → chỉ cập nhật cron/cấu hình.
             code_u, err = api("POST", f"/api/w/jobcrawler/schedules/update/{path}", token, body)
             print(f"schedule {name} ({cron}): cập nhật (HTTP {code_u})"
                   + (f" {err}" if code_u >= 400 else ""))
@@ -178,7 +192,7 @@ def ensure_schedules(token: str) -> None:
         print(f"schedule {name} ({cron}): HTTP {code}" + (f" {err}" if code >= 400 else ""))
     for name in OBSOLETE_SCHEDULES:
         path = f"u/jobcrawler/{name}"
-        if path not in have:
+        if path not in by_path:
             continue
         # schedules/update bỏ qua `enabled`; phải dùng setenabled riêng.
         code, err = api("POST", f"/api/w/jobcrawler/schedules/setenabled/{path}", token,

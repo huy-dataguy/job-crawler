@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -27,6 +28,13 @@ def _db(tmp_path: Path) -> Path:
     return tmp_path / "jobs.db"
 
 
+def _write_sync_state(now: datetime) -> None:
+    data_dir = pipeline.config.DATA_DIR
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / "neon_sync_state.json").write_text(
+        json.dumps({"last_sync": now.isoformat(timespec="seconds")}))
+
+
 def _insert_run(db: Path, *, source: str, status: str, finished_at: str | None,
                 started_at: str | None = None) -> None:
     conn = store.connect(db)
@@ -53,6 +61,7 @@ def test_health_check_alerts_once_then_recovers(monkeypatch, tmp_path: Path):
     db = _db(tmp_path)
     monkeypatch.setattr(pipeline.config, "DB_PATH", db)
     now = datetime(2026, 11, 17, 12, tzinfo=datetime.now().astimezone().tzinfo)
+    _write_sync_state(now)
     old = (now - timedelta(hours=30)).isoformat(timespec="seconds")
     fresh = now.isoformat(timespec="seconds")
     _insert_run(db, source="itviec", status="ok", finished_at=fresh)
@@ -83,6 +92,7 @@ def test_health_check_flags_stuck_running_run(monkeypatch, tmp_path: Path):
     db = _db(tmp_path)
     monkeypatch.setattr(pipeline.config, "DB_PATH", db)
     now = datetime(2026, 11, 17, 12, tzinfo=datetime.now().astimezone().tzinfo)
+    _write_sync_state(now)
     started = (now - timedelta(hours=3)).isoformat(timespec="seconds")
     _insert_run(db, source="topdev", status="running", finished_at=None,
                 started_at=started)
@@ -96,10 +106,26 @@ def test_health_check_flags_stuck_running_run(monkeypatch, tmp_path: Path):
                                  "age_minutes": 180.0}]
 
 
+def test_health_flags_stale_neon_sync(monkeypatch, tmp_path: Path):
+    db = _db(tmp_path)
+    monkeypatch.setattr(pipeline.config, "DB_PATH", db)
+    now = datetime(2026, 11, 17, 12, tzinfo=datetime.now().astimezone().tzinfo)
+    _write_sync_state(now - timedelta(hours=2))
+    fresh = now.isoformat(timespec="seconds")
+    for source in ("itviec", "topcv", "topdev", "companies"):
+        _insert_run(db, source=source, status="ok", finished_at=fresh)
+
+    result = pipeline.health_check(now=now, notifier=RecordingAlert())
+    assert result["ok"] is False
+    assert [i for i in result["issues"] if i["source"] == "neon_sync"] == [
+        {"source": "neon_sync", "reason": "stale", "age_minutes": 120.0}]
+
+
 def test_health_failed_alert_is_retried(monkeypatch, tmp_path: Path):
     db = _db(tmp_path)
     monkeypatch.setattr(pipeline.config, "DB_PATH", db)
     now = datetime(2026, 11, 17, 12, tzinfo=datetime.now().astimezone().tzinfo)
+    _write_sync_state(now)
     fresh = now.isoformat(timespec="seconds")
     old = (now - timedelta(hours=30)).isoformat(timespec="seconds")
     _insert_run(db, source="itviec", status="ok", finished_at=fresh)
