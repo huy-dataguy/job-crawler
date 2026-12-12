@@ -166,7 +166,7 @@ export default function JobExplorer({ filters, setF }: {
       </p>
 
       <div className="grid gap-4 lg:grid-cols-[300px_minmax(0,1fr)]">
-        <aside className="space-y-4">
+        <aside className="space-y-4 lg:sticky lg:top-[88px] lg:self-start">
           <ProfileCard filters={filters} set={set} onReset={reset} t={t} />
           {showFilters && (
             <FilterPanel filters={filters} set={set} setMark={setMark} reset={reset}
@@ -177,7 +177,7 @@ export default function JobExplorer({ filters, setF }: {
         </aside>
 
         <section className="space-y-3 min-w-0">
-          <div className="soft-card rounded-2xl p-3 space-y-2">
+          <div className="soft-card rounded-2xl p-3 space-y-2 lg:sticky lg:top-[88px] z-20">
             <div className="flex gap-2 flex-wrap items-center">
               <div className="relative flex-1 min-w-[220px]">
                 <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-faint text-sm" aria-hidden>⌕</span>
@@ -296,6 +296,8 @@ function ProfileCard({ filters, set, onReset, t }: {
           onClick={() => set({ relevance_min: filters.relevance_min >= 60 ? 40 : 60 })}>{t("Strong match 60+")}</Chip>
         <Chip active={filters.work_mode === "remote"}
           onClick={() => set({ work_mode: filters.work_mode === "remote" ? "" : "remote" })}>{t("Remote")}</Chip>
+        <Chip active={filters.city === "Hồ Chí Minh"}
+          onClick={() => set({ city: filters.city === "Hồ Chí Minh" ? "" : "Hồ Chí Minh" })}>{t("TP.HCM")}</Chip>
       </div>
     </div>
   );

@@ -213,4 +213,8 @@ registerVi({
   "Failed to load jobs.": "Không tải được việc làm.",
   "Star — keep to revisit": "Sao — giữ để quay lại",
   "Not OK — hide": "Không OK — ẩn",
+  "TP.HCM": "TP.HCM",
+  "remote": "Remote",
+  "hybrid": "Hybrid",
+  "onsite": "Tại văn phòng",
 });
