@@ -46,6 +46,7 @@ export type Job = {
   posted_at: string | null;
   relevance: number | null;
   matched: string[];
+  roles: string[];
   first_seen_at: string;
   last_seen_at: string;
   is_new: number;
@@ -94,21 +95,24 @@ export type Filters = {
   mark: MarkState;
   company_key: string; // khóa công ty chuẩn — cùng khóa với company card
   role: string; // "de,backend,fullstack,ds" — hướng ứng tuyển, rỗng = mọi ngành
+  relevance_min: number; // chỉ hiện job có điểm match >= mức này
   first_seen_hours: number; // crawler phát hiện trong N giờ qua (0 = tất cả)
   first_seen_today: number; // crawler phát hiện trong ngày hôm nay (giờ VN)
 };
 
-// Jobs mặc định = toàn bộ job IT còn mở, mới đăng trước. Không lọc theo CV,
-// không giới hạn hướng ứng tuyển / kinh nghiệm / trạng thái review.
+// Jobs mặc định = job IT còn mở, chấm theo CV của Huy. `relevance_min=40`
+// cắt phần lớn job ngoài hướng DE/Fullstack nhưng vẫn đủ rộng để không bỏ lỡ
+// job tốt; sort mặc định là "relevance" thay vì "posted".
 export const DEFAULT_FILTERS: Filters = {
   q: "", source: "", category: "", exp: "", tag: "", skill: "", level: "",
-  salary_min: 0, it_only: 1, since_hours: 0, sort: "posted", show_hidden: 0,
+  salary_min: 0, it_only: 1, since_hours: 0, sort: "relevance", show_hidden: 0,
   company_size: "", mark: "all", company_key: "",
   status: "open", city: "", work_mode: "",
-  role: "", first_seen_hours: 0, first_seen_today: 0,
+  role: "", relevance_min: 40, first_seen_hours: 0, first_seen_today: 0,
 };
 
-const NUM_KEYS = new Set(["salary_min", "it_only", "since_hours", "show_hidden", "first_seen_hours", "first_seen_today"]);
+const NUM_KEYS = new Set(["salary_min", "it_only", "since_hours", "show_hidden",
+  "relevance_min", "first_seen_hours", "first_seen_today"]);
 
 export function parseFilters(sp: URLSearchParams): { filters: Filters; page: number } {
   const f = { ...DEFAULT_FILTERS };
@@ -169,14 +173,15 @@ export function filterParams(f: Filters): string {
   p.set("it_only", String(f.it_only ?? 1));
   p.set("since_hours", String(f.since_hours || "0"));
   p.set("salary_min", String(f.salary_min || "0"));
+  p.set("relevance_min", String(f.relevance_min || "0"));
   p.set("show_hidden", String(f.show_hidden ?? 0));
   if (f.company_size) p.set("company_size", f.company_size);
-  if (f.sort && f.sort !== "posted") p.set("sort", f.sort);
+  p.set("sort", f.sort || "relevance");
   if (f.mark && f.mark !== "all") p.set("mark", f.mark);
   if (f.company_key) p.set("company_key", f.company_key);
   for (const [k, v] of Object.entries(f)) {
-    if (["it_only", "since_hours", "salary_min", "sort", "show_hidden", "company_size",
-         "mark", "company_key"].includes(k)) continue;
+    if (["it_only", "since_hours", "salary_min", "relevance_min", "sort",
+         "show_hidden", "company_size", "mark", "company_key"].includes(k)) continue;
     if (v) p.set(k, String(v));
   }
   return p.toString();

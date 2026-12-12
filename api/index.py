@@ -378,7 +378,7 @@ JOB_SELECT = """SELECT jobs.source, jobs.source_id, jobs.title, jobs.company, jo
        jobs.first_seen_at, jobs.last_seen_at, jobs.is_new, jobs.status,
        jobs.status_reason, jobs.valid_through, jobs.date_source,
        jobs.detail_checked_at, jobs.work_mode, jobs.employment_type, jobs.company_url,
-       jobs.effective_status, jobs.company_key,
+       jobs.effective_status, jobs.company_key, jobs.roles,
        g.size_raw AS company_size_raw, g.bucket AS company_bucket,
        g.num_employees AS company_num_employees,
        COALESCE(m.viewed,0) AS viewed, COALESCE(m.hidden,0) AS hidden,
