@@ -35,7 +35,7 @@ tiên sau khi mở máy là data tươi lại. Các schedule cũ (`crawl_all`,
 lại `provision.py`.
 
 Worker chạy **4 replica** (`deploy.replicas`) vì mỗi container chỉ xử lý 1 job
-bash: deep/companies dài không chặn được các lượt quick 4 lần/ngày. Máy yếu có
+bash: deep/companies dài không chặn được các lượt quick 5 lần/ngày. Máy yếu có
 thể giảm còn 2; đừng bật `NATIVE_MODE`/`NUM_WORKERS>1` vì Windmill từ chối job
 bash ở native mode.
 
@@ -55,7 +55,7 @@ bash ở native mode.
 | JC_RECHECK_BUDGET_ITVIEC/TOPCV/TOPDEV | 45/110/25 | Budget mỗi lượt `verify_open` (mỗi giờ) |
 | JC_COMPANY_ENRICH_BUDGET | 300 | Hồ sơ công ty làm giàu mỗi lượt |
 | JC_COMMIT_BATCH | 50 | Số job/lần commit khi không cần Telegram từng job |
-| JC_PIPELINE_STALE_MINUTES | 1080 | Không có lượt OK trong X phút → cảnh báo (18h, hợp lịch 4 lượt/ngày) |
+| JC_PIPELINE_STALE_MINUTES | 1080 | Không có lượt OK trong X phút → cảnh báo (18h, hợp lịch 5 lượt/ngày) |
 | JC_COMPANIES_STALE_MINUTES | 1080 | Ngưỡng riêng cho pipeline companies |
 | JC_RUNNING_STALE_MINUTES | 60 | Lượt chưa kết thúc quá X phút → coi như treo |
 | JC_DETAIL_ERROR_RATE / MIN_ATTEMPTS | 0.25 / 20 | Health cảnh báo khi >25% detail lỗi trong 24h |

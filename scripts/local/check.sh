@@ -14,7 +14,7 @@ age_min() { # tuổi (phút) của thời điểm cho trước "YYYY-MM-DD HH:MM
 echo "═══ 1. Windmill (scheduler chính — UI: http://localhost:8132/runs) ═══"
 if curl -fsS -m 4 http://localhost:8132/api/version >/dev/null 2>&1 \
    || curl -fsS -m 4 http://server:8000/api/version >/dev/null 2>&1; then
-  echo "  ✓ Windmill đang chạy — crawl 9h/12h/14h/16h (topdev :00 · itviec :02 · topcv :04) · health mỗi giờ"
+  echo "  ✓ Windmill đang chạy — crawl 9h/12h/14h/16h/18h (topdev :00 · itviec :02 · topcv :04) · health mỗi giờ"
 else
   echo "  ✗ Windmill KHÔNG chạy → scripts/local/windmill.sh up"
 fi
@@ -53,7 +53,7 @@ now = datetime.datetime.now(datetime.timezone.utc)
 for source, status, ts in rows:
     dt = datetime.datetime.fromisoformat(ts)
     age = int((now - dt).total_seconds() // 60)
-    # Crawl 4 lượt/ngày + companies 2 lượt/ngày → cho phép 18 giờ.
+    # Crawl 5 lượt/ngày + companies 2 lượt/ngày → cho phép 18 giờ.
     limit = 1080
     if age > limit:
         print(f"BAD|{source}|lượt cuối {age} phút trước — QUÁ CŨ (máy mới mở? đợi nhịp bù)")
