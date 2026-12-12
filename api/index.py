@@ -695,10 +695,13 @@ def api_health():
             for src in run_sources:
                 r = runs.get(src)
                 item = dict(r) if r else {"source": src, "status": "never_run"}
+                # Khớp lịch thật: crawl 5 lượt/ngày (gap tối đa 15h), companies
+                # 2 lượt/ngày (gap 12h). Dùng 18h như pipeline health_check,
+                # tránh chấm đỏ oan giữa các lượt.
                 item["healthy"] = bool(r and r["status"] in ("ok", "partial")
                                        and r["finished_at"]
                                        and datetime.now(r["finished_at"].tzinfo) - r["finished_at"]
-                                       < timedelta(hours=3 if src == "companies" else 1))
+                                       < timedelta(hours=18))
                 sources.append(item)
         return {"status": "ok" if all(s["healthy"] for s in sources) else "degraded",
                 "sources": sources, "counts": counts,
