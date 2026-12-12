@@ -548,7 +548,8 @@ def api_stats(source="", q="", category="", exp="", tag="", skill="", level="",
                         " count(DISTINCT company_key) FILTER (WHERE company_key IS NOT NULL) companies"
                         f" FROM jobs WHERE {where}", params)
             row = cur.fetchone()
-            out = {**dict(row), "generated_at": datetime.now().astimezone().isoformat(timespec="seconds")}
+            out = {**dict(row), "new_24h": row.get("last24", 0),
+                   "generated_at": datetime.now().astimezone().isoformat(timespec="seconds")}
             cur.execute("SELECT CASE WHEN exp_min<=0 THEN '0' WHEN exp_min>=5 THEN '5+'"
                         " ELSE exp_min::int::text END experience, count(*) n FROM jobs"
                         f" WHERE {where} AND exp_min IS NOT NULL GROUP BY 1"
